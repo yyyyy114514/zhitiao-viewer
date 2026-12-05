@@ -1,0 +1,56 @@
+# Dependencies & build caches
+node_modules/
+.vite/
+*.tsbuildinfo
+
+# Secrets, runtime DB, local caches & logs (NEVER commit)
+.env
+.env.*
+api/config.json
+api/auth-state.json
+api/index-store.json
+api/data/
+api/server.log
+api/*.log
+api/probe*.json
+api/out_*.html
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.enc.json
+ADMIN_BOOTSTRAP.txt
+
+# Local reverse-engineering / research artifacts (NEVER commit)
+.workbuddy/
+appdata/
+appdata2/
+dec/
+dex_dump/
+flows/
+frida/
+h5/
+libs/
+mitm/
+out/
+platform-tools/
+tmp/
+tools/
+ui-shots/
+venv16/
+*.apk
+c8750f0d.0
+shot*.png
+api/dump/
+api/app-traffic/
+api/tools/
+api/app-paths-*.json
+api/report-*.json
+api/ENDPOINTS.md
+api/FEATURES.md
+api/INTEGRATION.md
+api/README.md
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini

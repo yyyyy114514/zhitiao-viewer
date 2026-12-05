@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="ztRed" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#D12B24" />
+      <stop offset="100%" stop-color="#A81B16" />
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#ztRed)" />
+  <rect x="4.5" y="4.5" width="55" height="55" rx="11.5" fill="none" stroke="#F4D79A" stroke-opacity="0.65" stroke-width="1.6" />
+  <text
+    x="32"
+    y="44"
+    text-anchor="middle"
+    fill="#FFFDF8"
+    font-family="'Songti SC','Noto Serif SC','STSong','SimSun',Georgia,serif"
+    font-size="36"
+    font-weight="700"
+  >纸</text>
+</svg>

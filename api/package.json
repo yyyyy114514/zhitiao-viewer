@@ -1,0 +1,20 @@
+{
+  "name": "zhitiao-viewer-api",
+  "version": "1.0.0",
+  "description": "zhitiao-viewer（纸条阅览器）零依赖网关与本地归档服务：登录自有付费账号，提供多端阅览与离线下载",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node selftest.js",
+    "probe:h5": "node tools/probe-h5.js",
+    "probe:dexpaths": "node tools/probe-h5-dexpaths.js",
+    "probe:native": "node tools/probe-native-all.js",
+    "risk": "node tools/riskcheck.js",
+    "endpoints": "node tools/gen-endpoints-md.js"
+  },
+  "engines": {
+    "node": ">=16"
+  },
+  "license": "MIT",
+  "private": true
+}

@@ -1,0 +1,522 @@
+import React, { useEffect, useState } from 'react';
+import {
+  X,
+  Settings,
+  Check,
+  GraduationCap,
+  Type,
+  Columns2,
+  RotateCcw,
+  Image as ImageIcon,
+  Sparkles,
+  Trash2,
+  Loader2,
+  CheckCircle2,
+  AlertCircle,
+  Info,
+  ExternalLink,
+  Download,
+} from 'lucide-react';
+import type { PaperTheme, ReaderPrefs } from '../../types';
+import { GRADE_META, type GradeCode } from '../../lib/gradeFilter';
+import {
+  CLOUD_FONTS,
+  getCloudFontSpec,
+  type CachedFontMeta,
+  type CloudFontId,
+  type FontDownloadProgress,
+} from '../../lib/cloudFonts';
+
+export interface FontNotice {
+  type: 'ok' | 'err';
+  text: string;
+}
+
+interface Props {
+  open: boolean;
+  prefs: ReaderPrefs;
+  defaultMediaProxy?: boolean;
+  cachedFonts: Record<string, CachedFontMeta>;
+  fontProgress: FontDownloadProgress | null;
+  fontNotice?: FontNotice | null;
+  onSelectOrDownloadFont: (id: CloudFontId) => void;
+  onDeleteCachedFont: (id: CloudFontId) => void;
+  onClearAllFonts: () => void;
+  onUpdatePrefs: (next: ReaderPrefs) => void;
+  onClose: () => void;
+}
+
+const GRADE_ORDER: GradeCode[] = ['2', '1', '3', 'all'];
+
+function fmtFontBytes(bytes: number): string {
+  if (!bytes) return '';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+export const SiteSettingsModal: React.FC<Props> = ({
+  open,
+  prefs,
+  defaultMediaProxy = false,
+  cachedFonts,
+  fontProgress,
+  fontNotice,
+  onSelectOrDownloadFont,
+  onDeleteCachedFont,
+  onClearAllFonts,
+  onUpdatePrefs,
+  onClose,
+}) => {
+  const effectiveMediaProxy = prefs.mediaProxy !== undefined ? prefs.mediaProxy : defaultMediaProxy;
+  const activeFontId = (prefs.fontFamily || 'system') as CloudFontId;
+  const showNotes = prefs.showNotes !== false;
+  const [clearingCache, setClearingCache] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  const cachedList = Object.values(cachedFonts);
+  const totalCachedBytes = cachedList.reduce((sum, m) => sum + (m.totalBytes || 0), 0);
+
+  const handleClearFontCache = async () => {
+    setClearingCache(true);
+    try {
+      await onClearAllFonts();
+    } finally {
+      setClearingCache(false);
+    }
+  };
+
+  return (
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-[65] bg-black/45 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full sm:max-w-lg bg-[#FAF9F6] text-[#1F1E1B] rounded-t-3xl sm:rounded-3xl shadow-2xl border border-[#EBE8E0] overflow-hidden max-h-[88dvh] flex flex-col"
+      >
+        {/* Header */}
+        <div className="px-5 py-4 bg-white border-b border-[#EBE8E0] flex items-center justify-between shrink-0">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-xl bg-[#FCEAEA] text-[#C3241E] flex items-center justify-center">
+              <Settings className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="font-serif-zt font-bold text-base leading-tight">网站设置</h2>
+              <p className="text-[11px] text-[#8C887E]">偏好仅保存在当前浏览器，随时可调整</p>
+            </div>
+          </div>
+          <button
+            onClick={onClose}
+            className="p-2 rounded-full hover:bg-black/5 text-[#6E6B64] cursor-pointer"
+            aria-label="关闭设置"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Settings Sections */}
+        <div className="p-5 space-y-5 overflow-y-auto">
+          {/* Section 1: 学段切换 */}
+          <section className="space-y-2.5">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-[#4A4842]">
+              <GraduationCap className="w-4 h-4 text-[#C3241E]" />
+              <span>学习学段</span>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5">
+              {GRADE_ORDER.map((g) => {
+                const info = GRADE_META[g];
+                const active = prefs.grade === g;
+                return (
+                  <button
+                    key={g}
+                    onClick={() => onUpdatePrefs({ ...prefs, grade: g })}
+                    className={`p-3 rounded-2xl border text-left transition cursor-pointer relative ${
+                      active
+                        ? 'bg-[#FCEAEA]/70 border-[#C3241E] ring-1 ring-[#C3241E]/20'
+                        : 'bg-white border-[#EBE8E0] hover:border-[#D5CFC0]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className={`font-serif-zt font-bold text-sm ${active ? 'text-[#C3241E]' : 'text-[#1F1E1B]'}`}>
+                        {info.label}
+                      </span>
+                      {active && (
+                        <span className="w-4 h-4 rounded-full bg-[#C3241E] text-white flex items-center justify-center">
+                          <Check className="w-2.5 h-2.5" />
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-[#76736B] mt-1 leading-snug">{info.desc}</p>
+                  </button>
+                );
+              })}
+            </div>
+            <p className="text-[11px] text-[#8C887E] leading-relaxed">
+              切换后将自动联动范文题库、精选合集、范文月刊、学习计划与首页/发现精选内容。
+            </p>
+          </section>
+
+          {/* Section 2: 默认阅读排版 */}
+          <section className="bg-white rounded-2xl p-4 border border-[#EBE8E0] space-y-3.5">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-[#4A4842]">
+              <Type className="w-4 h-4 text-[#C3241E]" />
+              <span>阅读排版默认项</span>
+            </div>
+
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-[#6E6B64]">正文字号 ({prefs.fontSize}px)</span>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => onUpdatePrefs({ ...prefs, fontSize: Math.max(14, prefs.fontSize - 1) })}
+                  className="px-3 py-1 rounded-lg bg-[#F2F0EA] hover:bg-[#E7E3D9] cursor-pointer"
+                >
+                  A-
+                </button>
+                <button
+                  onClick={() => onUpdatePrefs({ ...prefs, fontSize: Math.min(23, prefs.fontSize + 1) })}
+                  className="px-3 py-1 rounded-lg bg-[#F2F0EA] hover:bg-[#E7E3D9] cursor-pointer"
+                >
+                  A+
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-[#6E6B64]">段落行距</span>
+              <div className="flex items-center gap-1.5">
+                {[
+                  [1.6, '紧凑'],
+                  [1.9, '舒适'],
+                  [2.2, '宽松'],
+                ].map(([lh, label]) => (
+                  <button
+                    key={String(lh)}
+                    onClick={() => onUpdatePrefs({ ...prefs, lineHeight: Number(lh) })}
+                    className={`px-2.5 py-1 rounded-lg cursor-pointer transition ${
+                      prefs.lineHeight === Number(lh) ? 'bg-[#C3241E] text-white' : 'bg-[#F2F0EA] text-[#5E5B54]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 pt-0.5">
+              {([
+                ['light', '原版暖白', 'bg-white border-[#DDD] text-[#222]'],
+                ['parchment', '护眼羊皮', 'bg-[#F4ECD8] border-[#DFCFA8] text-[#2E261B]'],
+                ['dark', '深色夜间', 'bg-[#161618] border-[#333] text-white'],
+              ] as Array<[PaperTheme, string, string]>).map(([th, label, cls]) => (
+                <button
+                  key={th}
+                  onClick={() => onUpdatePrefs({ ...prefs, theme: th })}
+                  className={`py-2 rounded-xl text-xs border cursor-pointer transition ${cls} ${
+                    prefs.theme === th ? 'ring-2 ring-[#C3241E]' : ''
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center justify-between gap-3 pt-2 border-t border-[#F2F0EA] text-xs">
+              <div className="min-w-0">
+                <p className="font-medium text-[#1F1E1B]">网页浏览显示范文「注」旁批</p>
+                <p className="text-[11px] text-[#8C887E] leading-snug mt-0.5">
+                  开启后可在阅读页点击高亮段落查看名师解析，导出文件与打印时自动隐藏。
+                </p>
+              </div>
+              <button
+                onClick={() => onUpdatePrefs({ ...prefs, showNotes: !showNotes })}
+                className={`shrink-0 whitespace-nowrap px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer transition ${
+                  showNotes ? 'bg-[#C3241E] text-white' : 'bg-[#F2F0EA] text-[#5E5B54]'
+                }`}
+              >
+                {showNotes ? '已开启' : '已隐藏'}
+              </button>
+            </div>
+          </section>
+
+          {/* Section 2.5: 阅读字体 */}
+          <section className="bg-white rounded-2xl p-4 border border-[#EBE8E0] space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-[#4A4842]">
+                <Sparkles className="w-4 h-4 text-[#C3241E]" />
+                <span>阅读字体</span>
+              </div>
+              {cachedList.length > 0 && (
+                <button
+                  onClick={handleClearFontCache}
+                  disabled={clearingCache || Boolean(fontProgress)}
+                  className="text-[11px] text-[#8C887E] hover:text-[#C3241E] disabled:opacity-40 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                >
+                  <Trash2 className="w-3 h-3" /> 清空缓存 ({cachedList.length}款 · {fmtFontBytes(totalCachedBytes)})
+                </button>
+              )}
+            </div>
+
+            <p className="text-[11px] text-[#8C887E] leading-relaxed">
+              提供 11 款开源与免费商用中文字体，完整下载并缓存至本地浏览器后启用。
+            </p>
+
+            {fontProgress && (
+              <div className="p-3 rounded-xl bg-[#FCEAEA]/60 border border-[#C3241E]/25 space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-[11px] text-[#9C1E19] font-medium">
+                  <span className="flex items-center gap-1.5 min-w-0 truncate">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span className="truncate">
+                      正在下载「{getCloudFontSpec(fontProgress.fontId).name}」 {fontProgress.done}/{fontProgress.total} · {fmtFontBytes(fontProgress.loadedBytes)}
+                    </span>
+                  </span>
+                  <span className="font-mono shrink-0">{fontProgress.percent}%</span>
+                </div>
+                <div className="h-1.5 rounded-full bg-white/80 overflow-hidden">
+                  <div
+                    className="h-full bg-[#C3241E] transition-all duration-150"
+                    style={{ width: `${fontProgress.percent}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {fontNotice && !fontProgress && (
+              <div
+                className={`px-3 py-2 rounded-xl text-[11px] flex items-center gap-2 ${
+                  fontNotice.type === 'err' ? 'bg-[#FBF5E6] text-[#8A5D12]' : 'bg-emerald-50 text-emerald-700'
+                }`}
+              >
+                {fontNotice.type === 'err' ? (
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span className="leading-snug">{fontNotice.text}</span>
+              </div>
+            )}
+
+            <div className="space-y-2">
+              {CLOUD_FONTS.map((font) => {
+                const active = activeFontId === font.id;
+                const meta = cachedFonts[font.id];
+                const isReady = font.id === 'system' || Boolean(meta);
+                const isDownloadingThis = fontProgress?.fontId === font.id;
+                const busyOther = Boolean(fontProgress && !isDownloadingThis);
+
+                return (
+                  <div
+                    key={font.id}
+                    className={`w-full p-3 rounded-2xl border text-left transition ${
+                      active
+                        ? 'bg-[#FCEAEA]/60 border-[#C3241E] ring-1 ring-[#C3241E]/20'
+                        : 'bg-[#FAF9F6] border-[#EBE8E0]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className={`font-bold text-sm ${active ? 'text-[#C3241E]' : 'text-[#1F1E1B]'}`}>
+                            {font.name}
+                          </span>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-white border border-[#E5E1D6] text-[#76736B] whitespace-nowrap">
+                            {font.badge}
+                          </span>
+                          {meta ? (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 font-medium whitespace-nowrap">
+                              已下载 {fmtFontBytes(meta.totalBytes)}
+                            </span>
+                          ) : font.id !== 'system' ? (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#F2F0EA] text-[#8C887E] whitespace-nowrap">
+                              未下载
+                            </span>
+                          ) : null}
+                        </div>
+                        <p className="text-[11px] text-[#76736B] mt-1 leading-snug">{font.desc}</p>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {isDownloadingThis ? (
+                          <span className="px-2.5 py-1.5 rounded-xl bg-[#FCEAEA] text-[#C3241E] text-[11px] font-medium flex items-center gap-1 whitespace-nowrap">
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                            {fontProgress.percent}%
+                          </span>
+                        ) : active ? (
+                          <span className="px-2.5 py-1.5 rounded-xl bg-[#C3241E] text-white text-[11px] font-medium flex items-center gap-1 whitespace-nowrap">
+                            <Check className="w-3 h-3" /> 使用中
+                          </span>
+                        ) : isReady ? (
+                          <button
+                            onClick={() => onSelectOrDownloadFont(font.id)}
+                            disabled={busyOther}
+                            className="px-3 py-1.5 rounded-xl bg-[#1F1E1B] hover:bg-black disabled:opacity-40 text-white text-[11px] font-medium cursor-pointer transition whitespace-nowrap"
+                          >
+                            应用
+                          </button>
+                        ) : (
+                          <button
+                            onClick={() => onSelectOrDownloadFont(font.id)}
+                            disabled={busyOther}
+                            className="px-2.5 py-1.5 rounded-xl bg-[#FCEAEA] hover:bg-[#C3241E] text-[#C3241E] hover:text-white disabled:opacity-40 text-[11px] font-medium flex items-center gap-1 cursor-pointer transition whitespace-nowrap"
+                          >
+                            <Download className="w-3 h-3" />
+                            下载并应用
+                          </button>
+                        )}
+
+                        {meta && !isDownloadingThis && (
+                          <button
+                            onClick={() => onDeleteCachedFont(font.id)}
+                            disabled={Boolean(fontProgress)}
+                            className="p-1.5 rounded-lg text-[#9A968C] hover:text-[#C3241E] hover:bg-black/5 disabled:opacity-30 cursor-pointer"
+                            title={`删除「${font.name}」本机缓存`}
+                            aria-label={`删除${font.name}缓存`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {isDownloadingThis && (
+                      <div className="mt-2 h-1.5 rounded-full bg-[#EFECE4] overflow-hidden">
+                        <div
+                          className="h-full bg-[#C3241E] transition-all duration-150"
+                          style={{ width: `${fontProgress.percent}%` }}
+                        />
+                      </div>
+                    )}
+
+                    <p
+                      className="mt-1.5 text-sm text-[#2C2A26] truncate"
+                      style={isReady ? { fontFamily: font.stack } : undefined}
+                    >
+                      {font.preview}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Section 3: 图片加载与 Tunnel 代理加速 */}
+          <section className="bg-white rounded-2xl p-4 border border-[#EBE8E0] space-y-2.5">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-[#4A4842]">
+              <ImageIcon className="w-4 h-4 text-[#C3241E]" />
+              <span>图片与公网隧道加载</span>
+            </div>
+            <div className="flex items-center justify-between gap-3 text-xs">
+              <div className="min-w-0">
+                <p className="font-medium text-[#1F1E1B]">全部图片经本站缓存代理</p>
+                <p className="text-[11px] text-[#8C887E] leading-snug mt-0.5">
+                  默认直连并在加载失败时自动回退代理；若经公网隧道或代理网络出现图片加载慢/裂图，可开启此项。
+                </p>
+              </div>
+              <button
+                onClick={() => onUpdatePrefs({ ...prefs, mediaProxy: !effectiveMediaProxy })}
+                className={`shrink-0 whitespace-nowrap px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer transition ${
+                  effectiveMediaProxy ? 'bg-[#C3241E] text-white' : 'bg-[#F2F0EA] text-[#5E5B54]'
+                }`}
+              >
+                {effectiveMediaProxy ? '已开启代理' : '自动回退'}
+              </button>
+            </div>
+          </section>
+
+          {/* Section 4: 横屏分栏布局 */}
+          <section className="hidden md:block bg-white rounded-2xl p-4 border border-[#EBE8E0] space-y-3">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-[#4A4842]">
+              <Columns2 className="w-4 h-4 text-[#C3241E]" />
+              <span>横屏分栏布局</span>
+            </div>
+
+            <div className="flex items-center justify-between text-xs">
+              <div>
+                <p className="font-medium text-[#1F1E1B]">左右分栏阅读模式</p>
+                <p className="text-[11px] text-[#8C887E]">关闭后收起右侧工作台，以单栏宽屏浏览</p>
+              </div>
+              <button
+                onClick={() => onUpdatePrefs({ ...prefs, splitCollapsed: !prefs.splitCollapsed })}
+                className={`px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer transition ${
+                  !prefs.splitCollapsed ? 'bg-[#C3241E] text-white' : 'bg-[#F2F0EA] text-[#5E5B54]'
+                }`}
+              >
+                {!prefs.splitCollapsed ? '已开启分栏' : '已收起分栏'}
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between text-xs pt-2 border-t border-[#F2F0EA]">
+              <span className="text-[#6E6B64]">当前左侧列表宽度：{prefs.feedWidth || 440}px</span>
+              <button
+                onClick={() => onUpdatePrefs({ ...prefs, feedWidth: 440, navCollapsed: false })}
+                className="px-2.5 py-1 rounded-lg bg-[#F2F0EA] hover:bg-[#E7E3D9] text-[#4A4842] flex items-center gap-1 cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" /> 恢复默认
+              </button>
+            </div>
+          </section>
+
+          {/* Section 5: 关于 */}
+          <section className="bg-white rounded-2xl p-4 border border-[#EBE8E0] space-y-3">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-[#4A4842]">
+              <Info className="w-4 h-4 text-[#C3241E]" />
+              <span>关于</span>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-[#C3241E] text-white flex items-center justify-center font-serif-zt font-bold text-lg shrink-0 shadow-xs">
+                纸
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-serif-zt font-bold text-sm text-[#1F1E1B]">纸条阅览器</span>
+                  <span className="px-2 py-0.5 rounded-full bg-[#FCEAEA] text-[#C3241E] text-[10px] font-semibold whitespace-nowrap">
+                    版本 1.0
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#76736B] mt-0.5 leading-snug">
+                  登录自有纸条付费会员账号，提供多端沉浸阅览、长图生成与离线导出服务。
+                </p>
+              </div>
+            </div>
+
+            <a
+              href="https://github.com/yyyyy114514/zhitiao-viewer"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[#FAF9F6] hover:bg-[#F2F0EA] border border-[#EBE8E0] text-xs text-[#2C2A26] transition"
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <svg viewBox="0 0 24 24" className="w-4 h-4 fill-current text-[#1F1E1B] shrink-0" aria-hidden="true">
+                  <path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0 0 24 12c0-6.63-5.37-12-12-12z" />
+                </svg>
+                <span className="font-mono text-[11px] truncate">github.com/yyyyy114514/zhitiao-viewer</span>
+              </span>
+              <ExternalLink className="w-3.5 h-3.5 text-[#8C887E] shrink-0" />
+            </a>
+          </section>
+        </div>
+
+        {/* Footer */}
+        <div className="px-5 py-3 bg-white border-t border-[#EBE8E0] flex items-center justify-between shrink-0">
+          <span className="text-[11px] text-[#9A968C]">纸条阅览器 · 版本 1.0</span>
+          <button
+            onClick={onClose}
+            className="px-5 py-1.5 rounded-full bg-[#1F1E1B] text-white text-xs font-medium cursor-pointer hover:bg-black transition"
+          >
+            完成
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
