@@ -5,6 +5,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { ANDROID_DEVICE_PRESETS, pickDevicePreset, encodeUserId } = require('./zt');
 
 const ROOT = path.join(__dirname, '..');
 const DATA_DIR = path.join(ROOT, 'data');
@@ -96,13 +97,19 @@ function randomAlphaNum(len) {
 }
 
 const DEFAULT_DEVICE_PROFILE = {
-  manufactures: 'Google',
-  phonetype: 'Pixel 8',
-  systemVersion: '15',
+  manufactures: ANDROID_DEVICE_PRESETS[0].manufactures,
+  phonetype: ANDROID_DEVICE_PRESETS[0].phonetype,
+  systemVersion: ANDROID_DEVICE_PRESETS[0].systemVersion,
+  buildId: ANDROID_DEVICE_PRESETS[0].buildId,
   imei: '',
-  channel: 'official',
+  channel: ANDROID_DEVICE_PRESETS[0].channel,
   specialVersion: '0x26040940',
 };
+
+function generateVisitorId() {
+  const num = '9' + String(10000000 + (crypto.randomBytes(4).readUInt32BE(0) % 89999999));
+  return encodeUserId(num);
+}
 
 function normalizeAdminPath(p) {
   let s = String(p || '').trim();
@@ -140,14 +147,24 @@ class Vault {
 
     let changed = false;
     if (!data) {
+      const picked = pickDevicePreset();
       data = {
         port: Number(process.env.PORT || legacyCfg.port || 8787),
         token: '',
         encryptUserId: '',
+        visitorId: generateVisitorId(),
         version: legacyCfg.version || '6.4.9',
         specialVersion: legacyCfg.specialVersion || '0x26040940',
         base: legacyCfg.base || 'https://zwzt-h5.zuowenzhitiao.com',
-        deviceProfile: { ...DEFAULT_DEVICE_PROFILE, imei: crypto.randomBytes(8).toString('hex') },
+        deviceProfile: {
+          manufactures: picked.manufactures,
+          phonetype: picked.phonetype,
+          systemVersion: picked.systemVersion,
+          buildId: picked.buildId,
+          channel: picked.channel,
+          specialVersion: '0x26040940',
+          imei: crypto.randomBytes(8).toString('hex'),
+        },
         mobile: '',
         password: '',
         loginMode: 'token-only',
@@ -209,19 +226,27 @@ class Vault {
     if (!data.adminPath) { data.adminPath = '/_zt_admin_' + crypto.randomBytes(4).toString('hex'); changed = true; }
     if (!data.adminAccessMode) { data.adminAccessMode = 'public_stealth'; changed = true; }
     if (!data.visitorPasscode) { data.visitorPasscode = randomAlphaNum(8); changed = true; }
+    if (!data.visitorId) { data.visitorId = generateVisitorId(); changed = true; }
     if (!data.specialVersion) { data.specialVersion = DEFAULT_DEVICE_PROFILE.specialVersion; changed = true; }
     if (!data.deviceProfile || typeof data.deviceProfile !== 'object') {
+      const picked = pickDevicePreset();
       data.deviceProfile = {
-        ...DEFAULT_DEVICE_PROFILE,
+        manufactures: picked.manufactures,
+        phonetype: picked.phonetype,
+        systemVersion: picked.systemVersion,
+        buildId: picked.buildId,
+        channel: picked.channel,
         imei: crypto.randomBytes(8).toString('hex'),
         specialVersion: data.specialVersion || DEFAULT_DEVICE_PROFILE.specialVersion,
       };
       changed = true;
     } else {
-      const merged = { ...DEFAULT_DEVICE_PROFILE, ...data.deviceProfile };
-      if (!merged.imei) merged.imei = crypto.randomBytes(8).toString('hex');
-      if (JSON.stringify(merged) !== JSON.stringify(data.deviceProfile)) {
-        data.deviceProfile = merged;
+      const curDp = data.deviceProfile;
+      const isOldPlaceholder = curDp.manufactures === 'Google' && curDp.phonetype === 'Pixel 8';
+      const baseDp = isOldPlaceholder ? { ...DEFAULT_DEVICE_PROFILE, imei: curDp.imei, specialVersion: curDp.specialVersion || DEFAULT_DEVICE_PROFILE.specialVersion } : { ...DEFAULT_DEVICE_PROFILE, ...curDp };
+      if (!baseDp.imei) baseDp.imei = crypto.randomBytes(8).toString('hex');
+      if (JSON.stringify(baseDp) !== JSON.stringify(data.deviceProfile)) {
+        data.deviceProfile = baseDp;
         changed = true;
       }
     }

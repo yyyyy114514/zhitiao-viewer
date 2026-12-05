@@ -88,10 +88,10 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
   const [showAccPwd, setShowAccPwd] = useState(false);
   const [accToken, setAccToken] = useState('');
   const [accUid, setAccUid] = useState('');
-  const [devManufactures, setDevManufactures] = useState('Google');
-  const [devPhonetype, setDevPhonetype] = useState('Pixel 8');
-  const [devSysVer, setDevSysVer] = useState('15');
-  const [devChannel, setDevChannel] = useState('official');
+  const [devManufactures, setDevManufactures] = useState('Xiaomi');
+  const [devPhonetype, setDevPhonetype] = useState('23127PN0CC');
+  const [devSysVer, setDevSysVer] = useState('14');
+  const [devChannel, setDevChannel] = useState('xiaomi');
   const [devSpecialVer, setDevSpecialVer] = useState('0x26040940');
   const [devImei, setDevImei] = useState('');
   const [accBusy, setAccBusy] = useState(false);
@@ -162,10 +162,10 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
       if (ov.ztAccount) {
         const dp = ov.ztAccount.deviceProfile || {};
         if (!accUid && ov.ztAccount.uidPlain) setAccUid(String(ov.ztAccount.uidPlain));
-        setDevManufactures(dp.manufactures || 'Google');
-        setDevPhonetype(dp.phonetype || 'Pixel 8');
-        setDevSysVer(dp.systemVersion || '15');
-        setDevChannel(dp.channel || 'official');
+        setDevManufactures(dp.manufactures || 'Xiaomi');
+        setDevPhonetype(dp.phonetype || '23127PN0CC');
+        setDevSysVer(dp.systemVersion || '14');
+        setDevChannel(dp.channel || 'xiaomi');
         setDevSpecialVer(ov.ztAccount.specialVersion || dp.specialVersion || '0x26040940');
         if (dp.imei) setDevImei(dp.imei);
       }
@@ -694,7 +694,7 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
                     <span className="text-[#76736B]">· 手机号：{overview?.ztAccount?.mobileMasked || '未保存'}</span>
                   </div>
                   <p className="text-[#76736B]">
-                    自动续登：{overview?.ztAccount?.hasSavedPassword ? '已保存加密密码' : '未保存密码'} · 协议版本：{overview?.ztAccount?.specialVersion || '0x26040940'} · {overview?.ztAccount?.deviceProfile?.phonetype || 'Pixel 8'}
+                    自动续登：{overview?.ztAccount?.hasSavedPassword ? '已保存加密密码' : '未保存密码'} · 协议版本：{overview?.ztAccount?.specialVersion || '0x26040940'} · {overview?.ztAccount?.deviceProfile?.phonetype || '23127PN0CC'}
                   </p>
                 </div>
                 <div className="flex gap-2 shrink-0 flex-wrap">
@@ -807,6 +807,34 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
                 <summary className="font-medium text-[#4A4842] cursor-pointer select-none">
                   高级：客户端请求参数
                 </summary>
+                <div className="flex items-center gap-1.5 flex-wrap mt-2.5">
+                  <span className="text-[11px] text-[#8C887E]">快捷预设：</span>
+                  {[
+                    { label: '小米 14', m: 'Xiaomi', p: '23127PN0CC', v: '14', c: 'xiaomi' },
+                    { label: '荣耀 100', m: 'HONOR', p: 'MAA-AN00', v: '14', c: 'huawei' },
+                    { label: 'vivo S18', m: 'vivo', p: 'V2302A', v: '14', c: 'vivo' },
+                    { label: 'OPPO Reno11', m: 'OPPO', p: 'PJH110', v: '14', c: 'oppo' },
+                    { label: 'Redmi K70', m: 'Xiaomi', p: '23113RKC6C', v: '14', c: 'xiaomi' },
+                  ].map((d) => (
+                    <button
+                      key={d.p}
+                      type="button"
+                      onClick={() => {
+                        setDevManufactures(d.m);
+                        setDevPhonetype(d.p);
+                        setDevSysVer(d.v);
+                        setDevChannel(d.c);
+                      }}
+                      className={`px-2 py-0.5 rounded-md border text-[11px] cursor-pointer transition ${
+                        devPhonetype === d.p
+                          ? 'bg-[#FCEAEA] border-[#C3241E]/40 text-[#C3241E] font-medium'
+                          : 'bg-white border-[#E5E1D6] text-[#5E5B54] hover:border-[#C3241E]/40'
+                      }`}
+                    >
+                      {d.label}
+                    </button>
+                  ))}
+                </div>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 mt-3">
                   <div>
                     <label className="text-[11px] text-[#76736B] block mb-1">设备品牌</label>

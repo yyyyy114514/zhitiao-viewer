@@ -18,7 +18,7 @@ function createAuth({ client, nativeClient, vault }) {
   function syncClients() {
     const v = vault.get();
     client.updateCredentials({ token: v.token, encryptUserId: v.encryptUserId });
-    client.updateDeviceProfile({ ...(v.deviceProfile || {}), version: v.version, specialVersion: v.specialVersion });
+    client.updateDeviceProfile({ ...(v.deviceProfile || {}), visitorId: v.visitorId, version: v.version, specialVersion: v.specialVersion });
     let plainUid = '';
     try {
       plainUid = v.encryptUserId ? decodeUserId(v.encryptUserId) : '';
@@ -177,7 +177,7 @@ function createAuth({ client, nativeClient, vault }) {
     }
     if (deviceProfile && typeof deviceProfile === 'object') {
       const merged = { ...(cur.deviceProfile || {}) };
-      for (const k of ['manufactures', 'phonetype', 'systemVersion', 'imei', 'channel', 'specialVersion']) {
+      for (const k of ['manufactures', 'phonetype', 'systemVersion', 'buildId', 'imei', 'channel', 'specialVersion']) {
         if (deviceProfile[k] !== undefined && String(deviceProfile[k]).trim() !== '') {
           merged[k] = String(deviceProfile[k]).trim();
         }

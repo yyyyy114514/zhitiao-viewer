@@ -78,7 +78,15 @@ flowchart LR
 
 ## 快速开始
 
-### 环境要求
+### 方式一：免安装独立运行版（推荐，直接打开即用）
+
+前往本仓库的 **[GitHub Releases](https://github.com/yyyyy114514/zhitiao-viewer/releases)** 下载对应压缩包：
+- **Windows 开箱即用独立版（`zhitiao-viewer-v1.0.0-win-x64.zip`）**：内置官方签名 Node 运行时与已编译前端，**无需安装 Node.js / npm**。解压后直接双击 **`启动纸条阅览器.bat`**（或无黑框版本 **`后台静默启动.vbs`**），会自动启动本地服务并打开浏览器。首次启动会直接打开管理后台并在窗口显示初始管理员密码，登录你的纸条付费 VIP 账号即可使用。
+- **全平台免编译轻量包（`zhitiao-viewer-v1.0.0-prebuilt.zip`）**：适合已安装 Node.js `>= 22` 的 Windows / macOS / Linux 用户，解压即运行 `node api/server.js --open`（或执行 `./start.sh`），无需编译前端。
+
+### 方式二：从源码自行构建
+
+#### 环境要求
 - **Node.js `>= 18`**（建议 Node 22+ / 24+，服务端使用 Node 内置 `node:sqlite`）
 - **一个已开通「作文纸条 VIP 付费会员」的自有账号**
 

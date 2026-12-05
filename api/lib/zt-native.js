@@ -3,10 +3,7 @@
 // Integrates shared global throttling, retry backoff, and dynamic credentials.
 
 const crypto = require('crypto');
-const https = require('https');
-const zlib = require('zlib');
-const { URL } = require('url');
-const { throttle, reportResult, KEEP_ALIVE_AGENT } = require('./zt');
+const { throttle, reportResult, sendHttp2OrHttps, ANDROID_DEVICE_PRESETS } = require('./zt');
 
 const NATIVE_DEV = '9Ql.S6g)`9?Rl2P7';
 const NATIVE_KEY = '7018427170aa6d3581ba5a23e0546289';
@@ -36,15 +33,16 @@ function nativeSign({ userid, noteVersion, path, timestamp, encryptData }) {
 
 class NativeClient {
   constructor(opt = {}) {
+    const def = ANDROID_DEVICE_PRESETS[0];
     this.userid = opt.userid || '';
     this.token = opt.token || '';
     this.imei = opt.imei || crypto.randomBytes(8).toString('hex');
     this.noteVersion = opt.noteVersion || '6.4.9';
     this.version = opt.version || '0x26040940';
-    this.manufactures = opt.manufactures || 'Google';
-    this.phonetype = opt.phonetype || 'Pixel 8';
-    this.systemVersion = opt.systemVersion || '15';
-    this.channel = opt.channel || 'official';
+    this.manufactures = opt.manufactures || def.manufactures;
+    this.phonetype = opt.phonetype || def.phonetype;
+    this.systemVersion = opt.systemVersion || def.systemVersion;
+    this.channel = opt.channel || def.channel;
     this.teVer = opt.teVer || '1';
     this.base = (opt.base || NATIVE_BASE).replace(/\/$/, '');
     this.timeout = opt.timeout || 20000;
@@ -81,6 +79,7 @@ class NativeClient {
       te_ver: this.teVer,
       sign,
       timestamp: String(ts),
+      'accept-encoding': 'gzip',
       'user-agent': 'okhttp/4.12.0',
       accept: 'application/json, text/plain, */*',
     };
@@ -136,30 +135,7 @@ class NativeClient {
   }
 
   _send(url, method, headers, body) {
-    return new Promise((resolve, reject) => {
-      const u = new URL(url);
-      const req = https.request(
-        { hostname: u.hostname, port: u.port || 443, path: u.pathname + u.search, method, headers, agent: KEEP_ALIVE_AGENT, timeout: this.timeout },
-        (resp) => {
-          const chunks = [];
-          resp.on('data', (c) => chunks.push(c));
-          resp.on('end', () => {
-            let buf = Buffer.concat(chunks);
-            const enc = String(resp.headers['content-encoding'] || '').toLowerCase().trim();
-            try {
-              if (enc === 'gzip') buf = zlib.gunzipSync(buf);
-              else if (enc === 'deflate') buf = zlib.inflateSync(buf);
-              else if (enc === 'br') buf = zlib.brotliDecompressSync(buf);
-            } catch {}
-            resolve({ status: resp.statusCode, headers: resp.headers, buffer: buf });
-          });
-        }
-      );
-      req.on('error', reject);
-      req.on('timeout', () => req.destroy(new Error('timeout ' + this.timeout + 'ms')));
-      if (body) req.write(body);
-      req.end();
-    });
+    return sendHttp2OrHttps(url, method, headers, body, { timeoutMs: this.timeout });
   }
 
   _decode(res) {

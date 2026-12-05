@@ -113,6 +113,8 @@ class CrawlWorker {
             await this.resolvers.fetchAndArchiveItem(item.kind, item.id);
             this.todayCrawled++;
             done++;
+            const pauseMs = 750 + Math.floor(Math.random() * 1150) + (this.todayCrawled % 10 === 0 ? 2200 + Math.floor(Math.random() * 1800) : 0);
+            await new Promise((r) => setTimeout(r, pauseMs));
           } catch {
             failed++;
           }

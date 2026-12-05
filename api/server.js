@@ -8,6 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');
+const { execFile } = require('child_process');
 const { URL } = require('url');
 
 const { Vault, DATA_DIR, BOOTSTRAP_FILE, normalizeAdminPath } = require('./lib/vault');
@@ -48,6 +49,7 @@ const PORT = Number(process.env.PORT || vState.port || 8787);
 const client = new ZhitiaoClient({
   token: vState.token,
   encryptUserId: vState.encryptUserId,
+  visitorId: vState.visitorId,
   version: vState.version,
   specialVersion: vState.specialVersion,
   base: vState.base,
@@ -62,10 +64,10 @@ const nativeClient = new NativeClient({
   token: vState.token,
   noteVersion: vState.version,
   version: vState.specialVersion || dp.specialVersion || '0x26040940',
-  manufactures: dp.manufactures || 'Google',
-  phonetype: dp.phonetype || 'Pixel 8',
-  systemVersion: dp.systemVersion || '15',
-  channel: dp.channel || 'official',
+  manufactures: dp.manufactures || 'Xiaomi',
+  phonetype: dp.phonetype || '23127PN0CC',
+  systemVersion: dp.systemVersion || '14',
+  channel: dp.channel || 'xiaomi',
   imei: process.env.ZT_IMEI || dp.imei || '',
 });
 
@@ -2872,11 +2874,54 @@ function warmupHotFeeds() {
   })();
 }
 
+function openSystemBrowser(targetUrl) {
+  if (!/^https?:\/\/127\.0\.0\.1:\d+(?:\/[^\s"']*)?$/i.test(String(targetUrl || ''))) return;
+  try {
+    let child;
+    if (process.platform === 'win32') {
+      child = execFile('cmd.exe', ['/c', 'start', '', targetUrl], { windowsHide: true });
+    } else if (process.platform === 'darwin') {
+      child = execFile('open', [targetUrl]);
+    } else {
+      child = execFile('xdg-open', [targetUrl]);
+    }
+    if (child && typeof child.unref === 'function') child.unref();
+  } catch {}
+}
+
 if (require.main === module) {
+  const autoOpen = process.argv.includes('--open') || process.env.ZT_AUTO_OPEN === '1';
   // Tune HTTP keep-alive for Cloudflare Tunnel (cloudflared pools persistent connections)
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 66000;
   server.requestTimeout = 120000;
+
+  server.on('error', (err) => {
+    if (err && err.code === 'EADDRINUSE') {
+      const probeReq = http.get(`http://127.0.0.1:${PORT}/api/v1/bootstrap`, { timeout: 2500 }, (resp) => {
+        resp.resume();
+        if (resp.statusCode === 200) {
+          console.log(`检测到纸条阅览器已在 http://127.0.0.1:${PORT} 运行。`);
+          if (autoOpen) {
+            console.log('正在为你打开浏览器窗口...');
+            openSystemBrowser(`http://127.0.0.1:${PORT}/`);
+          }
+          setTimeout(() => process.exit(0), 600);
+          return;
+        }
+        console.error(`端口 ${PORT} 已被其他程序占用，可通过环境变量 PORT=8788 指定其他端口后重试。`);
+        process.exit(1);
+      });
+      probeReq.on('error', () => {
+        console.error(`端口 ${PORT} 已被其他程序占用，可通过环境变量 PORT=8788 指定其他端口后重试。`);
+        process.exit(1);
+      });
+      return;
+    }
+    console.error('服务启动失败:', err && err.message ? err.message : err);
+    process.exit(1);
+  });
+
   server.listen(PORT, '0.0.0.0', () => {
     setTimeout(() => warmupHotFeeds(), 2500).unref();
     const v = vault.get();
@@ -2892,6 +2937,12 @@ if (require.main === module) {
       console.log('  管理员密码:', vault.firstBootInfo.adminPassword);
       console.log('  预设访客口令:', vault.firstBootInfo.visitorPasscode);
       console.log('  ======================================================');
+    }
+    if (autoOpen) {
+      const openUrl = vault.firstBootInfo || !v.token
+        ? `http://127.0.0.1:${PORT}${v.adminPath}`
+        : `http://127.0.0.1:${PORT}/`;
+      setTimeout(() => openSystemBrowser(openUrl), 400).unref();
     }
   });
 }
