@@ -163,7 +163,7 @@ cloudflared tunnel --url http://127.0.0.1:8787
 
 - **图片防裂图**：自动将 `http://` 纸条 CDN 图片升级为 `https://`，并在直连失败时回退至本站 `/api/v1/media-proxy`；如公网环境直连图床较慢，可在前台「设置」中开启全代理模式。
 - **首屏提速**：HTML 内联首屏引导数据与日新缓存，管理后台、金句海报与图片导出均采用懒加载独立分包。
-- **隐私安全**：公网分享时建议在后台启用 `shared_readonly` 预设与 `passcode` 或 `invite` 门禁，并将后台访问模式设为 `localhost_only`。
+- **隐私安全**：公网分享时建议在后台启用 `shared_readonly` 预设与 `passcode` 或 `invite` 门禁，并将后台访问模式设为 `localhost_only`；若通过本机 `cloudflared` 接入并希望按访客真实公网 IP 独立限流/封禁，启动网关时可显式设置环境变量 `ZT_TRUST_CF_HEADERS=1`（默认关闭以防止本机伪造 `CF-Ray`/`CF-Connecting-IP`）。
 
 ---
 

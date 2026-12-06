@@ -189,13 +189,13 @@ function sanitizeExportHtml(rawHtml) {
     out = out
       .replace(/<!--[\s\S]*?-->/g, '')
       .replace(/<(script|iframe|object|embed|svg|math|style|form|applet|template|base|meta|link)\b[\s\S]*?<\/\1\s*>/gi, '')
-      .replace(/<\/?(?:script|iframe|object|embed|svg|math|style|form|input|button|textarea|select|applet|template|base|meta|link)\b[^>]*\/?>/gi, '');
+      .replace(/<\/?(?:script|iframe|object|embed|svg|math|style|form|input|button|textarea|select|applet|template|base|meta|link)\b[^>]*\/?>/gi, '')
+      // Strip inline event handlers, srcdoc, and formaction even when separated by quotes or '/' without whitespace
+      .replace(/(?:\s+|\/+|(?<=["']))on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*)/gi, ' ')
+      .replace(/(?:\s+|\/+|(?<=["']))(?:srcdoc|formaction)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*)/gi, ' ');
   }
-  // Strip inline event handlers, srcdoc, formaction, and unsafe URI schemes
-  out = out
-    .replace(/\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/\s+(?:srcdoc|formaction)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/\b(href|src|xlink:href)\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+))/gi, (m, attr, _full, dq, sq, bare) => {
+  // Neutralize unsafe URI schemes
+  out = out.replace(/\b(href|src|xlink:href)\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+))/gi, (m, attr, _full, dq, sq, bare) => {
       const raw = dq !== undefined ? dq : sq !== undefined ? sq : bare || '';
       const compact = raw
         .replace(/&#x([0-9a-f]+);?/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))

@@ -775,7 +775,13 @@ async function getArticle(idOrEncoded, { forceRefresh = false, offlineOnly } = {
     return { ...norm, archivedAt };
   });
   assertTextNotBlacklisted([doc.title, doc.subtitle, doc.text]);
-  return store.filterBlacklisted(doc);
+  const out = sanitizeOut(doc);
+  if (!out) {
+    const err = new Error('not_found');
+    err.code = 404;
+    throw err;
+  }
+  return out;
 }
 
 async function getPost(pid, { forceRefresh = false, offlineOnly } = {}) {
@@ -841,7 +847,13 @@ async function getPost(pid, { forceRefresh = false, offlineOnly } = {}) {
     err.code = 404;
     throw err;
   }
-  return store.filterBlacklisted(doc);
+  const out = sanitizeOut(doc);
+  if (!out) {
+    const err = new Error('not_found');
+    err.code = 404;
+    throw err;
+  }
+  return out;
 }
 
 async function getTopic(topicId, { forceRefresh = false, offlineOnly } = {}) {
@@ -918,7 +930,13 @@ async function getTopic(topicId, { forceRefresh = false, offlineOnly } = {}) {
     err.code = 404;
     throw err;
   }
-  return store.filterBlacklisted(doc);
+  const out = sanitizeOut(doc);
+  if (!out) {
+    const err = new Error('not_found');
+    err.code = 404;
+    throw err;
+  }
+  return out;
 }
 
 async function getArticleAudio(idOrEncoded) {

@@ -1724,6 +1724,7 @@ curl -X POST "http://127.0.0.1:8787/api/local/invites?hours=12&maxUses=2&note=fr
                   <option value="article">屏蔽文章 ID</option>
                   <option value="post">屏蔽帖子 ID</option>
                   <option value="collection">屏蔽合集 ID</option>
+                  <option value="topic">屏蔽专题 ID</option>
                 </select>
                 <input value={blValue} onChange={(e) => setBlValue(e.target.value)} placeholder="输入 ID 或敏感词" className="px-3 py-2 rounded-xl bg-[#F7F6F2] border border-[#E5E1D6] text-xs" />
                 <input value={blNote} onChange={(e) => setBlNote(e.target.value)} placeholder="备注" className="px-3 py-2 rounded-xl bg-[#F7F6F2] border border-[#E5E1D6] text-xs" />

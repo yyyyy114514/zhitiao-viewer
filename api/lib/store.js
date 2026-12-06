@@ -207,23 +207,60 @@ function hasExcessiveQuantifiers(p) {
   let prevBroad = false;
   let broadQuants = 0;
   let totalVarQuants = 0;
+  const groupStack = [];
+  const markBroad = () => {
+    prevBroad = true;
+    if (groupStack.length > 0) groupStack[groupStack.length - 1].hasBroad = true;
+  };
   for (let i = 0; i < p.length; i++) {
     const ch = p[i];
     if (escaped) {
       escaped = false;
-      prevBroad = ch === 's' || ch === 'S' || ch === 'w' || ch === 'W' || ch === 'd' || ch === 'D';
+      if (ch === 's' || ch === 'S' || ch === 'w' || ch === 'W' || ch === 'd' || ch === 'D' || ch === 'p' || ch === 'P') {
+        markBroad();
+      } else {
+        prevBroad = false;
+      }
       continue;
     }
     if (ch === '\\') { escaped = true; continue; }
     if (inClass) {
       if (ch === ']') {
         inClass = false;
-        prevBroad = true;
+        markBroad();
       }
       continue;
     }
     if (ch === '[') { inClass = true; prevBroad = false; continue; }
-    if (ch === '.') { prevBroad = true; continue; }
+    if (ch === '(') {
+      groupStack.push({ hasBroad: false });
+      prevBroad = false;
+      // Skip non-capturing / lookaround prefix (?..., (?<=, (?<!, (?<name>
+      if (p[i + 1] === '?') {
+        const next2 = p[i + 2] || '';
+        if (next2 === ':' || next2 === '=' || next2 === '!') {
+          i += 2;
+        } else if (next2 === '<' && (p[i + 3] === '=' || p[i + 3] === '!')) {
+          i += 3;
+        } else if (next2 === '<') {
+          const endName = p.indexOf('>', i + 3);
+          if (endName > i + 2) i = endName;
+        } else {
+          i += 1;
+        }
+      }
+      continue;
+    }
+    if (ch === ')') {
+      const top = groupStack.pop();
+      const hadBroad = Boolean(top && top.hasBroad);
+      if (hadBroad && groupStack.length > 0) {
+        groupStack[groupStack.length - 1].hasBroad = true;
+      }
+      prevBroad = hadBroad;
+      continue;
+    }
+    if (ch === '.') { markBroad(); continue; }
     if (ch === '*' || ch === '+') {
       totalVarQuants++;
       if (prevBroad) broadQuants++;
@@ -241,7 +278,7 @@ function hasExcessiveQuantifiers(p) {
           const max = m[3] ? Number(m[3]) : Infinity;
           if (hasComma && max !== min) {
             totalVarQuants++;
-            if (prevBroad || max === Infinity) broadQuants++;
+            if (prevBroad || max === Infinity || max - min > 8) broadQuants++;
           }
           i = close;
           prevBroad = false;
@@ -251,7 +288,7 @@ function hasExcessiveQuantifiers(p) {
     }
     if (ch !== '?') prevBroad = false;
   }
-  return broadQuants > 1 || totalVarQuants > 3;
+  return broadQuants > 1 || totalVarQuants > 2;
 }
 
 function buildSafeRegex(pattern) {
@@ -520,7 +557,7 @@ function evaluateAdvancedFilter(item, fullBodyText, spec) {
     if (!spec.anyWords.some((aw) => scopedL.includes(aw.toLowerCase()))) return false;
   }
   // Optional safe regex (capped input length to prevent linear scan spikes)
-  if (spec.regex && !spec.regex.test(scopedL.slice(0, 16000))) return false;
+  if (spec.regex && !spec.regex.test(scopedL.slice(0, 8000))) return false;
 
   return true;
 }
@@ -1664,7 +1701,7 @@ class Store {
   addBlacklist(ruleType, value, note = '') {
     const rt = String(ruleType || '').trim();
     const val = String(value || '').trim();
-    if (!['article', 'post', 'collection', 'keyword'].includes(rt) || !val) throw new Error('bad_blacklist_rule');
+    if (!['article', 'post', 'collection', 'topic', 'keyword'].includes(rt) || !val) throw new Error('bad_blacklist_rule');
     const info = this.db
       .prepare('INSERT INTO blacklist (rule_type, value, note, created_at) VALUES (?, ?, ?, ?)')
       .run(rt, val, String(note || '').slice(0, 200), Date.now());
@@ -1695,14 +1732,51 @@ class Store {
     return this.isTextBlacklisted(`${doc.title || ''} ${doc.subtitle || ''} ${doc.plain_text || ''} ${doc.text || ''}`);
   }
 
+  _inferItemKind(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    if (typeof obj.topic === 'string' || obj.aiAnalysis !== undefined) return 'topic';
+    if (
+      obj.conception !== undefined ||
+      obj.htmlContent !== undefined ||
+      obj.imgList !== undefined ||
+      obj.paragraphId !== undefined ||
+      (obj.circle && typeof obj.circle === 'object')
+    ) {
+      return 'post';
+    }
+    if (obj.name !== undefined && obj.title === undefined) return 'collection';
+    if (obj.title !== undefined || obj.articleId !== undefined || obj.provenanceName !== undefined) return 'article';
+    return '';
+  }
+
   _isItemObjectBlacklisted(item) {
     if (!item || typeof item !== 'object') return false;
-    const a = item.article || item;
-    const id = a.id != null ? String(a.id) : '';
-    if (id && (this.isIdBlacklisted('article', id) || this.isIdBlacklisted('post', id) || this.isIdBlacklisted('collection', id) || this.isIdBlacklisted('topic', id))) {
-      return true;
+    if (item.article && typeof item.article === 'object') {
+      const aid = item.article.id != null ? String(item.article.id) : '';
+      if (aid && this.isIdBlacklisted('article', aid)) return true;
     }
-    const text = [a.title, a.name, a.subtitle, a.conception, a.content, a.text, a.topic, item.title, item.name].filter(Boolean).join(' ');
+    if (item.topic && typeof item.topic === 'object') {
+      const tid = item.topic.id != null ? String(item.topic.id) : '';
+      if (tid && this.isIdBlacklisted('topic', tid)) return true;
+    }
+    const a = item.article || item;
+    if (!item.article && a.id != null) {
+      const kind = this._inferItemKind(a);
+      if (kind && this.isIdBlacklisted(kind, String(a.id))) return true;
+    }
+    const text = [
+      a.title,
+      a.name,
+      a.subtitle,
+      a.conception,
+      a.content,
+      a.text,
+      typeof a.topic === 'string' ? a.topic : '',
+      item.title,
+      item.name,
+    ]
+      .filter(Boolean)
+      .join(' ');
     if (text && this.isTextBlacklisted(text)) return true;
     return false;
   }
@@ -1715,10 +1789,13 @@ class Store {
         .map((item) => this.filterBlacklisted(item));
     }
     if (typeof data === 'object') {
-      if (this._isItemObjectBlacklisted(data)) return null;
       const out = {};
       for (const [k, v] of Object.entries(data)) {
-        out[k] = typeof v === 'object' && v !== null ? this.filterBlacklisted(v) : v;
+        if ((k === 'themeArticle' || k === 'sentenceArticle') && v && typeof v === 'object' && this._isItemObjectBlacklisted(v)) {
+          out[k] = null;
+        } else {
+          out[k] = typeof v === 'object' && v !== null ? this.filterBlacklisted(v) : v;
+        }
       }
       return out;
     }

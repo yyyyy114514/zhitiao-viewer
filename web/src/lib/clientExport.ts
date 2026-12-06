@@ -349,7 +349,7 @@ export async function buildClientStandaloneHtml(
         out = out
           .replace(/<(?:script|iframe|object|embed|svg|math|style|link|meta|base|form|frame|frameset|template)\b[\s\S]*?<\/(?:script|iframe|object|embed|svg|math|style|link|meta|base|form|frame|frameset|template)\s*>/gi, '')
           .replace(/<\/?(?:script|iframe|object|embed|svg|math|style|link|meta|base|form|frame|frameset|template)\b[^>]*\/?>/gi, '')
-          .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+          .replace(/(?:\s+|\/+|(?<=["']))on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*)/gi, ' ');
       }
       if (stripImages) out = out.replace(/<img\b[^>]*\/?>/gi, '');
       return out;
@@ -520,13 +520,31 @@ export async function exportPrintPdf(entries: ExportEntry[], title?: string, pre
     triggerDownload(html, `${safeFileName(title || entryTitle(entries[0]))}_可打印.html`, 'text/html;charset=utf-8');
     return;
   }
-  const printScript = '<script>window.onload=function(){setTimeout(function(){window.print();},350);};</script>';
-  const bodyEndIdx = html.lastIndexOf('</body>');
-  const printableHtml =
-    bodyEndIdx >= 0 ? `${html.slice(0, bodyEndIdx)}${printScript}${html.slice(bodyEndIdx)}` : `${html}${printScript}`;
+  // Trigger printing from opener window so standalone HTML retains strict script-src 'none' CSP
+  let printed = false;
+  const invokePrintOnce = () => {
+    if (printed) return;
+    printed = true;
+    window.setTimeout(() => {
+      try {
+        if (!win.closed) {
+          win.focus();
+          win.print();
+        }
+      } catch {}
+    }, 350);
+  };
   win.document.open();
-  win.document.write(printableHtml);
+  win.document.write(html);
   win.document.close();
+  try {
+    win.addEventListener('load', invokePrintOnce, { once: true });
+  } catch {}
+  if (win.document.readyState === 'complete') {
+    invokePrintOnce();
+  } else {
+    window.setTimeout(invokePrintOnce, 900);
+  }
 }
 
 export function exportExcerptsMarkdown(excerpts: ExcerptItem[]) {

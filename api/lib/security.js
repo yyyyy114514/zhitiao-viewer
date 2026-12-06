@@ -26,11 +26,12 @@ function isLoopbackIp(ip) {
 }
 
 // Extract real visitor IP safely:
-// Only trust CF-Connecting-IP when peer socket is local loopback, CF proxy trust is enabled,
-// a valid CF-Ray header is present, and CF-Connecting-IP is a valid IPv4/IPv6 literal.
-function getClientIp(req) {
+// Only trust CF-Connecting-IP when explicitly opted-in (ZT_TRUST_CF_HEADERS=1 or opts.trustCfHeaders=true),
+// peer socket is local loopback, a valid CF-Ray header is present, and CF-Connecting-IP is a valid IPv4/IPv6 literal.
+function getClientIp(req, opts = {}) {
   const remote = (req.socket && req.socket.remoteAddress) || '';
-  if (isLoopbackIp(remote) && process.env.ZT_TRUST_CF_HEADERS !== '0') {
+  const trustCf = process.env.ZT_TRUST_CF_HEADERS === '1' || Boolean(opts && opts.trustCfHeaders);
+  if (isLoopbackIp(remote) && trustCf) {
     const cfRay = req.headers && typeof req.headers['cf-ray'] === 'string' ? req.headers['cf-ray'].trim() : '';
     const cfIp = req.headers && typeof req.headers['cf-connecting-ip'] === 'string' ? req.headers['cf-connecting-ip'].trim() : '';
     if (cfRay && /^[0-9a-f]{8,}-[a-z]{3}$/i.test(cfRay) && cfIp && cfIp.length <= 64 && net.isIP(cfIp) !== 0) {
