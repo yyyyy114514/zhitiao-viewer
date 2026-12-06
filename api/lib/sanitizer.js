@@ -56,7 +56,7 @@ const ALLOWED_MEDIA_HOSTS = new Set([
   'zwzt-h5.zuowenzhitiao.com',
 ]);
 
-const HTTP_ZT_URL_RE = /http:\/\/((?:[a-z0-9-]+\.)*zuowenzhitiao\.com)(?=\/|$)/gi;
+const HTTP_ZT_URL_RE = /http:\/\/((?:[a-z0-9-]+\.)*zuowenzhitiao\.com)(?=[/?#]|$)/gi;
 
 function normalizeZhitiaoHttps(str) {
   if (typeof str !== 'string' || !str.includes('http://')) return str;
@@ -91,8 +91,9 @@ function sanitizePublicData(val, ownerUid = '', salt = 'zt', depth = 0) {
 
 function sanitizeError(err) {
   const code = Number(err && err.code);
+  const errCodeStr = String((err && err.code) || '');
   const msg = String((err && err.message) || '');
-  if (code === 400 || /missing_param|bad_param|invalid/i.test(msg)) {
+  if (code === 400 || errCodeStr === 'ZIP_LIMIT_EXCEEDED' || /missing_param|bad_|invalid|zip_too_many|zip_size/i.test(msg)) {
     return { status: 400, body: { error: 'bad_request', message: '请求参数有误' } };
   }
   if (code === 401) {
@@ -101,8 +102,17 @@ function sanitizeError(err) {
   if (code === 403) {
     return { status: 403, body: { error: 'forbidden', message: '当前功能未开放或无权访问' } };
   }
-  if (code === 404 || code === 402 || /不存在|未取到/.test(msg)) {
+  if (code === 404 || code === 402 || errCodeStr === 'ENOENT' || /ENOENT|不存在|未取到/.test(msg)) {
     return { status: 404, body: { error: 'not_found', message: '内容不存在或已下线' } };
+  }
+  if (code === 409 || errCodeStr === 'SQLITE_CONSTRAINT' || /UNIQUE constraint|SQLITE_CONSTRAINT/i.test(msg)) {
+    return { status: 409, body: { error: 'conflict', message: '数据已存在或约束冲突' } };
+  }
+  if (code === 413) {
+    return { status: 413, body: { error: 'payload_too_large', message: '请求体过大' } };
+  }
+  if (code === 415 || /unsupported_media_type/i.test(msg)) {
+    return { status: 415, body: { error: 'unsupported_media_type', message: '不支持的媒体类型' } };
   }
   if (code === 429) {
     return { status: 429, body: { error: 'rate_limited', message: '请求过于频繁，请稍后再试' } };
@@ -113,15 +123,34 @@ function sanitizeError(err) {
   return { status: 502, body: { error: 'upstream_unavailable', message: '上游数据暂时不可用，请稍后重试' } };
 }
 
+const SAFE_ZT_MEDIA_HOST_RE = /^(?:zt-cdn|music-bscdn|wx-oss|img|oss|cdn|static)[a-z0-9-]*\.zuowenzhitiao\.com$/i;
+
 function isAllowedMediaUrl(rawUrl) {
   try {
     const u = new URL(String(rawUrl || '').trim());
     if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
     if (u.port || u.username || u.password) return false;
     const host = u.hostname.toLowerCase();
+    const cleanPath = u.pathname.replace(/\/{2,}/g, '/');
+    if (/^\/(?:api|longApi)(?:\/|$)/i.test(cleanPath)) return false;
     if (ALLOWED_MEDIA_HOSTS.has(host)) return true;
-    // Allow additional Zhitiao CDN/OSS subdomains while blocking private/API hosts
-    if (host.endsWith('.zuowenzhitiao.com') && host !== 'app1.zuowenzhitiao.com' && !/^\/(api|longApi)\//i.test(u.pathname)) {
+    if (SAFE_ZT_MEDIA_HOST_RE.test(host)) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedAudioUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    if (u.port || u.username || u.password) return false;
+    const cleanPath = u.pathname.replace(/\/{2,}/g, '/');
+    if (/^\/(?:api|longApi)(?:\/|$)/i.test(cleanPath)) return false;
+    const host = u.hostname.toLowerCase();
+    if (host === 'music-bscdn.zuowenzhitiao.com') return true;
+    if (isAllowedMediaUrl(rawUrl) && /\.(mp3|m4a|aac|ogg|wav)$/i.test(cleanPath)) {
       return true;
     }
     return false;
@@ -137,4 +166,5 @@ module.exports = {
   sanitizePublicData,
   sanitizeError,
   isAllowedMediaUrl,
+  isAllowedAudioUrl,
 };

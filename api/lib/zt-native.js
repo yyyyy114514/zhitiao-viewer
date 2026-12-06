@@ -123,6 +123,9 @@ class NativeClient {
           reportResult(true);
           return this._decode(res);
         }
+        if (res.status === 401 || res.status === 403) {
+          return { httpStatus: res.status, ok: false, code: res.status, msg: text.slice(0, 200), headers: res.headers };
+        }
         reportResult(false);
         lastErr = new Error(text.length ? 'native_http_' + res.status : 'native_empty_body');
       } catch (e) {

@@ -45,13 +45,17 @@ export class WebSpeechController {
     this.speakCurrent();
   }
 
+  private speakGen = 0;
+
   pause() {
+    this.speakGen++;
     this.playing = false;
     if (WebSpeechController.isSupported()) window.speechSynthesis.cancel();
     this.cb.onStateChange(false);
   }
 
   stop() {
+    this.speakGen++;
     this.playing = false;
     this.index = 0;
     if (WebSpeechController.isSupported()) window.speechSynthesis.cancel();
@@ -77,6 +81,7 @@ export class WebSpeechController {
 
   private speakCurrent() {
     if (!WebSpeechController.isSupported()) return;
+    const gen = ++this.speakGen;
     window.speechSynthesis.cancel();
     if (this.index >= this.paragraphs.length) {
       this.playing = false;
@@ -90,12 +95,12 @@ export class WebSpeechController {
     u.lang = 'zh-CN';
     u.rate = this.rate;
     u.onend = () => {
-      if (!this.playing) return;
+      if (gen !== this.speakGen || !this.playing) return;
       this.index++;
       this.speakCurrent();
     };
     u.onerror = () => {
-      if (!this.playing) return;
+      if (gen !== this.speakGen || !this.playing) return;
       this.playing = false;
       this.cb.onStateChange(false);
     };

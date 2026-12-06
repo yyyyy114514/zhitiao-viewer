@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { X, Download, Sparkles } from 'lucide-react';
-import { renderQuotePosterToCanvas, saveFilename } from '../../lib/clientExport';
+import { renderQuotePosterToCanvas, saveFilename, triggerDownload } from '../../lib/clientExport';
+import { formatQuoteMultiline, formatZhitiaoInlineTitle } from '../../lib/quoteFormat';
 
 interface Props {
   open: boolean;
@@ -11,34 +12,45 @@ interface Props {
 }
 
 export const QuotePosterModal: React.FC<Props> = ({ open, initialQuote, sourceTitle, sourceAuthor, onClose }) => {
-  const [quote, setQuote] = useState(initialQuote);
+  const [quote, setQuote] = useState(() => formatQuoteMultiline(initialQuote));
   const [style, setStyle] = useState<'paper' | 'crimson' | 'ink'>('paper');
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
-    setQuote(initialQuote);
+    setQuote(formatQuoteMultiline(initialQuote));
   }, [initialQuote]);
+
+  const cleanSourceTitle = formatZhitiaoInlineTitle(sourceTitle) || '纸条摘录';
 
   useEffect(() => {
     if (!open || !canvasRef.current) return;
-    const textToDraw = (quote || initialQuote || '字句生花，纸短情长。').trim();
+    const textToDraw = (quote || formatQuoteMultiline(initialQuote) || '字句生花，纸短情长。').trim();
     renderQuotePosterToCanvas(canvasRef.current, {
       quote: textToDraw,
-      sourceTitle: sourceTitle || '纸条摘录',
+      sourceTitle: cleanSourceTitle,
       sourceAuthor,
       style,
     });
-  }, [open, quote, initialQuote, sourceTitle, sourceAuthor, style]);
+  }, [open, quote, initialQuote, cleanSourceTitle, sourceAuthor, style]);
 
   if (!open) return null;
 
   const handleSavePng = () => {
-    if (!canvasRef.current) return;
-    const url = canvasRef.current.toDataURL('image/png');
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = saveFilename(`金句海报_${sourceTitle}`, 'png');
-    a.click();
+    const c = canvasRef.current;
+    if (!c) return;
+    const filename = saveFilename(`金句海报_${cleanSourceTitle}`, 'png');
+    c.toBlob((blob) => {
+      if (blob) {
+        triggerDownload(blob, filename, 'image/png');
+      } else {
+        const a = document.createElement('a');
+        a.href = c.toDataURL('image/png');
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+    }, 'image/png');
   };
 
   return (

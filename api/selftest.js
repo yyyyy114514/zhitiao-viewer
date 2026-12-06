@@ -6,7 +6,10 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { SENSITIVE_KEYS, normalizeZhitiaoHttps } = require('./lib/sanitizer');
-const { stripEssayAnnotations, buildMarkdown, buildStandaloneHtml } = require('./lib/html2text');
+const { stripEssayAnnotations, parseQuoteTitle, ensureArticleHtml, buildMarkdown, buildStandaloneHtml } = require('./lib/html2text');
+const { createAuth } = require('./lib/auth');
+const { Store } = require('./lib/store');
+const os = require('os');
 
 const BASE = process.argv[2] || 'http://127.0.0.1:8787';
 const ROOT = __dirname;
@@ -135,7 +138,7 @@ function parseBootstrapFile() {
     check(`GET ${ep} (valid + 0 sensitive keys)`, ok, leaks.length ? `LEAKS: ${leaks.slice(0, 5).join(', ')}` : `HTTP 200`);
   }
 
-  // 6. Official Audio Endpoint
+  // 6. Official Audio Endpoint & Zero-Disk Audio Stream Pass-Through
   const aud = await req('/api/v1/article/24793/audio');
   const audJ = JSON.parse(aud.text || '{}');
   check(
@@ -143,52 +146,96 @@ function parseBootstrapFile() {
     aud.status === 200 && audJ.available === true && /music-bscdn\.zuowenzhitiao\.com/.test(audJ.url || '') && !/userId=|encryptUserId=/i.test(audJ.url || ''),
     audJ.available ? `duration=${audJ.duration}s` : aud.text.slice(0, 80)
   );
+  const badAudSsrf = await req('/api/v1/audio-stream?url=' + encodeURIComponent('https://127.0.0.1/evil.mp3'));
+  const badAudApi = await req('/api/v1/audio-stream?url=' + encodeURIComponent('https://zwzt-h5.zuowenzhitiao.com/api/user/login'));
+  const mediaCacheDir = path.join(ROOT, 'data', 'media-cache');
+  const mediaBefore = fs.existsSync(mediaCacheDir) ? fs.readdirSync(mediaCacheDir).length : 0;
+  const audHead = audJ.url
+    ? await req('/api/v1/audio-stream?url=' + encodeURIComponent(audJ.url), { method: 'HEAD' })
+    : { status: 0, headers: {} };
+  const mediaAfter = fs.existsSync(mediaCacheDir) ? fs.readdirSync(mediaCacheDir).length : 0;
+  check(
+    'GET/HEAD /api/v1/audio-stream blocks SSRF/API & streams audio/mpeg with 0 disk writes',
+    badAudSsrf.status === 403 &&
+      badAudApi.status === 403 &&
+      audHead.status === 200 &&
+      /audio\//i.test(String(audHead.headers['content-type'] || '')) &&
+      mediaAfter === mediaBefore,
+    `ssrf=${badAudSsrf.status} api=${badAudApi.status} head=${audHead.status} ct=${audHead.headers['content-type']} diskDelta=${mediaAfter - mediaBefore}`
+  );
 
-  // 7. Single-item downloads
-  for (const fmt of ['md', 'txt', 'html']) {
-    const d = await req(`/api/v1/article/24793/download?format=${fmt}`);
-    check(`GET /api/v1/article/24793/download?format=${fmt}`, d.status === 200 && d.buffer.length > 500, `${d.buffer.length} bytes`);
-  }
-  const td = await req('/api/v1/topic/1/download?format=md');
-  check('GET /api/v1/topic/1/download?format=md', td.status === 200 && td.text.includes('智能解析'), `${td.buffer.length} bytes`);
+  // 7. Zero Server Download Storage Verification (100% Client-Side PDF/ZIP Downloads)
+  const tmpZipsExists = fs.existsSync(path.join(ROOT, 'data', 'tmp-zips'));
+  const pdfProfExists = fs.existsSync(path.join(ROOT, 'data', 'pdf-browser-profile'));
+  const oldJobRes = await req('/api/v1/download-jobs', { method: 'POST', body: { scope: 'basket', items: [] } });
+  const oldPdfRes = await req('/api/v1/export/pdf?kind=article&id=8571');
+  const oldArtDlRes = await req('/api/v1/article/24793/download?format=md');
+  check(
+    'Zero server download storage (no tmp-zips/pdf-browser-profile on disk, legacy server download routes 404)',
+    !tmpZipsExists && !pdfProfExists && oldJobRes.status === 404 && oldPdfRes.status === 404 && oldArtDlRes.status === 404,
+    `tmpZips=${tmpZipsExists} pdfProf=${pdfProfExists} jobs=${oldJobRes.status} pdf=${oldPdfRes.status} dl=${oldArtDlRes.status}`
+  );
 
-  // 8. Async Batch ZIP Job (with images)
-  const jobCreate = await req('/api/v1/download-jobs', {
+  // Advanced multi-dimensional search facets & complex query checks
+  const facetsRes = await req('/api/v1/search/facets');
+  const facetsJ = JSON.parse(facetsRes.text || '{}');
+  check(
+    'Advanced search facets endpoint (/api/v1/search/facets returns archive stats & categories)',
+    facetsRes.status === 200 && facetsJ.ok === true && Number(facetsJ.totalDocs || 0) >= 2 && Array.isArray(facetsJ.topCategories),
+    `docs=${facetsJ.totalDocs} cats=${(facetsJ.topCategories || []).length}`
+  );
+
+  const advLocalRes = await req('/api/v1/search/advanced', {
     method: 'POST',
     body: {
-      scope: 'basket',
-      title: '自测合辑',
-      items: [
-        { kind: 'article', id: '24793' },
-        { kind: 'post', id: '19575285' },
-        { kind: 'topic', id: '1' },
-      ],
-      formats: ['md', 'html'],
-      includeImages: true,
+      source: 'local',
+      q: 'id:24793',
+      mustWords: '思辨 中考',
+      excludeWords: '绝不可能出现的词xyz',
+      grades: ['1'],
+      minWords: 500,
+      hasCover: true,
+      hasImages: true,
+      sort: 'words_desc',
     },
   });
-  const jobCreateJ = JSON.parse(jobCreate.text || '{}');
-  let zipOk = false;
-  let zipDetail = '';
-  if (jobCreate.status === 202 && jobCreateJ.jobId) {
-    for (let i = 0; i < 30; i++) {
-      await new Promise((r) => setTimeout(r, 500));
-      const st = await req(`/api/v1/download-jobs/${jobCreateJ.jobId}`);
-      const stJ = JSON.parse(st.text || '{}');
-      if (stJ.status === 'done') {
-        const zf = await req(`/api/v1/download-jobs/${jobCreateJ.jobId}/file`);
-        const isPkZip = zf.buffer.length > 4 && zf.buffer[0] === 0x50 && zf.buffer[1] === 0x4b && zf.buffer[2] === 0x03 && zf.buffer[3] === 0x04;
-        zipOk = zf.status === 200 && isPkZip && zf.buffer.length > 5000;
-        zipDetail = `PKZIP ${zf.buffer.length} bytes (${stJ.filename})`;
-        break;
-      }
-      if (stJ.status === 'error') {
-        zipDetail = 'job error: ' + stJ.error;
-        break;
-      }
-    }
-  }
-  check('Async batch ZIP job (MD + HTML + Images)', zipOk, zipDetail);
+  const advLocalJ = JSON.parse(advLocalRes.text || '{}');
+  const advExcludedRes = await req('/api/v1/search/advanced', {
+    method: 'POST',
+    body: {
+      source: 'local',
+      q: 'id:24793 -思辨',
+    },
+  });
+  const advExcludedJ = JSON.parse(advExcludedRes.text || '{}');
+  check(
+    'Advanced search complex filters (boolean AND/NOT, id:, grade, wordCount, hasCover/hasImages)',
+    advLocalRes.status === 200 &&
+      advLocalJ.ok === true &&
+      Array.isArray(advLocalJ.list) &&
+      advLocalJ.list.some((x) => x.id === '24793') &&
+      advExcludedRes.status === 200 &&
+      Array.isArray(advExcludedJ.list) &&
+      !advExcludedJ.list.some((x) => x.id === '24793'),
+    `matched=${advLocalJ.total} excludedTotal=${advExcludedJ.total}`
+  );
+
+  // Golden quote pipe parser & short-quote plain-text HTML structuring
+  const qParsed = parseQuoteTitle('和谐，不是一百个人发出同一种声音，|而是当一百个人发出一百个声音时，|他们同时彼此尊重。');
+  const colParsed = parseQuoteTitle('句子素材 | 那些「冷门但封神」的高级古诗文', { coverPic: 'https://example.com/a.jpg' });
+  const structuredBody = ensureArticleHtml('适用主题：\n尊重不同声音。\n\n出处：\n语出电影《天与地》。');
+  check(
+    'Golden quote pipe parser & structured short-quote HTML formatter',
+    qParsed.isQuote === true &&
+      qParsed.lines.length === 3 &&
+      !qParsed.inlineText.includes('|') &&
+      qParsed.inlineText === '和谐，不是一百个人发出同一种声音，而是当一百个人发出一百个声音时，他们同时彼此尊重。' &&
+      colParsed.isQuote === false &&
+      colParsed.inlineText === '句子素材 ｜ 那些「冷门但封神」的高级古诗文' &&
+      structuredBody.includes('<p><strong>适用主题：</strong></p>') &&
+      structuredBody.includes('<p><strong>出处：</strong></p>'),
+    `quoteLines=${qParsed.lines.length} col=${colParsed.inlineText.slice(0, 14)}`
+  );
 
   // 9. Public Feature, Speed, Tunnel, Calendar, Grade, Annotation, Infinite-Scroll & Link Checks
   const rootHtml = await req('/');
@@ -306,6 +353,40 @@ function parseBootstrapFile() {
   // Exposure isolation default check
   const favBlockedPub = await req('/api/v1/self/favorites');
   check('Exposure isolation: /api/v1/self/favorites blocked (403) in shared_readonly', favBlockedPub.status === 403, `HTTP ${favBlockedPub.status}`);
+
+  // Localhost-only unauthenticated hourly invite API & CF Tunnel anti-spoof check
+  const localInvCf = await req('/api/local/invites', {
+    method: 'POST',
+    headers: { 'cf-connecting-ip': '203.0.113.9' },
+    body: { hours: 2, maxUses: 3, note: 'spoof' },
+  });
+  const localInvCsrf = await req('/api/local/invites', {
+    method: 'POST',
+    headers: { origin: 'https://evil.example.com' },
+    body: { hours: 2, maxUses: 3, note: 'csrf' },
+  });
+  const localInvCreate = await req('/api/local/invites', {
+    method: 'POST',
+    body: { hours: 2, maxUses: 3, note: 'local-selftest' },
+  });
+  const localInvJ = JSON.parse(localInvCreate.text || '{}');
+  const localInvExpDeltaH = localInvJ.expiresAt ? (localInvJ.expiresAt - Date.now()) / 3600000 : 0;
+  let localInvDelOk = false;
+  if (localInvJ.code) {
+    const delR = await req(`/api/local/invites/${encodeURIComponent(localInvJ.code)}`, { method: 'DELETE' });
+    localInvDelOk = delR.status === 200;
+  }
+  check(
+    'Localhost-only unauthenticated hourly invite API (local 200, CF 403, CSRF 403, ~2h TTL)',
+    localInvCf.status === 403 &&
+      localInvCsrf.status === 403 &&
+      localInvCreate.status === 200 &&
+      Boolean(localInvJ.code) &&
+      localInvExpDeltaH > 1.9 &&
+      localInvExpDeltaH < 2.1 &&
+      localInvDelOk,
+    `cf=${localInvCf.status} csrf=${localInvCsrf.status} local=${localInvCreate.status} deltaH=${localInvExpDeltaH.toFixed(2)}`
+  );
 
   // 10. Admin Auth, Dynamic Injection, Gate Modes, Localhost Anti-CF-Spoof, Offline Zero-Upstream (when bootstrap/env password matches)
   const bs = parseBootstrapFile();
@@ -435,6 +516,115 @@ function parseBootstrapFile() {
     }
   } else {
     check('Admin bootstrap credentials loaded', false, 'Missing api/data/ADMIN_BOOTSTRAP.txt');
+  }
+
+  // Unit test: Auth auto-refresh on Zhitiao H5 400 "用户未登录", Native 400 empty-msg, & setManualToken mode preservation
+  {
+    const memVaultData = {
+      token: 'stale-tok',
+      encryptUserId: 'enc-uid-1',
+      mobile: '13800138000',
+      password: 'secret-password',
+      loginMode: 'password',
+      visitorId: 'vis-1',
+      version: '6.4.9',
+      specialVersion: '0x26040940',
+      deviceProfile: {},
+    };
+    const mockVault = {
+      get: () => ({ ...memVaultData }),
+      update: (patch) => Object.assign(memVaultData, patch),
+    };
+    let h5Calls = 0;
+    let loginCalls = 0;
+    const mockClient = {
+      token: memVaultData.token,
+      encryptUserId: memVaultData.encryptUserId,
+      userIdPlain: '10000001',
+      updateCredentials({ token, encryptUserId }) {
+        if (token !== undefined) this.token = token;
+        if (encryptUserId !== undefined) this.encryptUserId = encryptUserId;
+      },
+      updateDeviceProfile() {},
+      async request(apiPath) {
+        if (apiPath === '/api/user/login') {
+          loginCalls++;
+          return { status: 200, data: { token: `fresh-tok-${loginCalls}`, id: '10000001' } };
+        }
+        h5Calls++;
+        if (this.token === 'stale-tok') {
+          return { status: 400, data: { status: 400, msg: '用户未登录' } };
+        }
+        return { status: 200, data: { status: 200, data: { ok: true, tok: this.token } } };
+      },
+    };
+    const mockNative = {
+      userid: '10000001',
+      token: 'stale-native',
+      updateCredentials({ userid, token }) {
+        if (userid !== undefined) this.userid = userid;
+        if (token !== undefined) this.token = token;
+      },
+      updateDeviceProfile() {},
+      async request() {
+        if (this.token === 'stale-native') {
+          return { httpStatus: 200, ok: false, code: 400, msg: '', data: { msg: '', status: 400 } };
+        }
+        return { httpStatus: 200, ok: true, code: 200, data: { nativeOk: true, tok: this.token } };
+      },
+    };
+    const testAuth = createAuth({ client: mockClient, nativeClient: mockNative, vault: mockVault });
+    const h5Out = await testAuth.callUpstreamH5('/api/content/dailyRecommend/recommend');
+    check(
+      'Auth auto-refresh triggers on H5 HTTP 400 "用户未登录" and retries transparently',
+      Boolean(h5Out && h5Out.ok && h5Out.tok === 'fresh-tok-1' && loginCalls === 1 && h5Calls === 2),
+      `loginCalls=${loginCalls} h5Calls=${h5Calls}`
+    );
+
+    // Reset native token to stale & verify native 400 empty-msg auto-refreshes when outside 60s guard
+    const testAuth2 = createAuth({ client: mockClient, nativeClient: mockNative, vault: mockVault });
+    mockNative.token = 'stale-native';
+    const natOut = await testAuth2.callUpstreamNative('/content/modelEssay/list');
+    check(
+      'Auth auto-refresh triggers on Native code 400 empty-msg and retries transparently',
+      Boolean(natOut && natOut.nativeOk && natOut.tok === 'fresh-tok-2' && loginCalls === 2),
+      `loginCalls=${loginCalls} tok=${natOut && natOut.tok}`
+    );
+
+    testAuth2.setManualToken('manual-tok', '10000001');
+    check(
+      'setManualToken preserves password auto-refresh mode when mobile+password exist in Vault',
+      testAuth2.canAutoRefresh() === true && testAuth2.state().mode === 'password',
+      `mode=${testAuth2.state().mode} canAuto=${testAuth2.canAutoRefresh()}`
+    );
+  }
+
+  // Unit test: Store.pruneMaintenance retains recently-expired SWR feed_cache rows (7-day grace)
+  {
+    const tmpDbPath = path.join(os.tmpdir(), `zt-selftest-swr-${Date.now()}.db`);
+    const tmpStore = new Store(tmpDbPath);
+    try {
+      const now = Date.now();
+      tmpStore.db
+        .prepare('INSERT OR REPLACE INTO feed_cache (cache_key, payload_json, updated_at, expires_at) VALUES (?, ?, ?, ?)')
+        .run('recent_stale', JSON.stringify({ v: 1 }), now - 3600_000, now - 600_000);
+      tmpStore.db
+        .prepare('INSERT OR REPLACE INTO feed_cache (cache_key, payload_json, updated_at, expires_at) VALUES (?, ?, ?, ?)')
+        .run('ancient_stale', JSON.stringify({ v: 2 }), now - 10 * 86400_000, now - 8 * 86400_000);
+      const pruned = tmpStore.pruneMaintenance({ purgeAllFeed: false });
+      const recentHit = tmpStore.getFeedCache('recent_stale', true);
+      const ancientHit = tmpStore.getFeedCache('ancient_stale', true);
+      check(
+        'Store.pruneMaintenance preserves SWR feed_cache within 7-day grace & prunes >7d rows',
+        recentHit.hit === true && ancientHit.hit === false && pruned.prunedFeedRows === 1,
+        `recentHit=${recentHit.hit} ancientHit=${ancientHit.hit} pruned=${pruned.prunedFeedRows}`
+      );
+    } finally {
+      try { tmpStore.close(); } catch {}
+      for (const suf of ['', '-wal', '-shm']) {
+        try { if (fs.existsSync(tmpDbPath + suf)) fs.unlinkSync(tmpDbPath + suf); } catch {}
+      }
+    }
   }
 
   const passed = results.filter((r) => r.ok).length;

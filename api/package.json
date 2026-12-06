@@ -1,6 +1,6 @@
 {
   "name": "zhitiao-viewer-api",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "zhitiao-viewer（纸条阅览器）零依赖网关与本地归档服务：登录自有付费账号，提供多端阅览与离线下载",
   "main": "server.js",
   "scripts": {
@@ -13,7 +13,7 @@
     "endpoints": "node tools/gen-endpoints-md.js"
   },
   "engines": {
-    "node": ">=16"
+    "node": ">=22.5.0"
   },
   "license": "MIT",
   "private": true

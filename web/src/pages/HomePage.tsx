@@ -24,6 +24,7 @@ import {
   toChinaDateString,
 } from '../lib/gradeFilter';
 import { handleImgError, mediaThumbSrc } from '../lib/mediaUrl';
+import { formatQuoteMultiline, parseZhitiaoTitle } from '../lib/quoteFormat';
 import { useInfiniteScroll } from '../lib/useInfiniteScroll';
 
 interface Props {
@@ -36,6 +37,7 @@ interface Props {
   onJumpSearch: (word?: string) => void;
   onJumpMonthly: (monthlyId: string) => void;
   initialSubTab?: 'daily' | 'fanwen';
+  onFeedHealthChange?: (health: { loadedLiveInfo: boolean; unconfiguredOrFailed: boolean }) => void;
 }
 
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
@@ -80,6 +82,7 @@ export const HomePage: React.FC<Props> = ({
   onJumpSearch,
   onJumpMonthly,
   initialSubTab = 'daily',
+  onFeedHealthChange,
 }) => {
   const [subTab, setSubTab] = useState<'daily' | 'fanwen'>(
     initialSubTab === 'fanwen' && exposure.fanwen ? 'fanwen' : exposure.home_daily ? 'daily' : 'fanwen'
@@ -140,6 +143,16 @@ export const HomePage: React.FC<Props> = ({
       })
       .finally(() => setDailyLoading(false));
   }, [subTab, exposure.home_daily, dailyData]);
+
+  // Report whether real live upstream data loaded (gates onboarding tour vs account-setup prompt)
+  useEffect(() => {
+    if (!exposure.home_daily) return;
+    if (dailyData && !dailyData._localFallback) {
+      onFeedHealthChange?.({ loadedLiveInfo: true, unconfiguredOrFailed: false });
+    } else if (dailyData?._localFallback || dailyErr) {
+      onFeedHealthChange?.({ loadedLiveInfo: false, unconfiguredOrFailed: true });
+    }
+  }, [dailyData, dailyErr, exposure.home_daily, onFeedHealthChange]);
 
   const loadMoreDailyStream = useCallback(async () => {
     if (streamLoading || !streamHasMore) return;
@@ -228,6 +241,8 @@ export const HomePage: React.FC<Props> = ({
       setFwList((prev) => [...prev, ...(r?.pageData?.list || [])]);
       setFwHasMore(Boolean(r?.pageData?.hasMore));
       setFwPage(next);
+    } catch {
+      setFwHasMore(false);
     } finally {
       setFwLoading(false);
     }
@@ -329,23 +344,31 @@ export const HomePage: React.FC<Props> = ({
     return [...map.entries()];
   }, [monthlyBooks]);
 
+  let firstTourCardMarked = false;
+
   const renderArticleDailyCard = (art: any, featured = false) => {
     if (!art?.id) return null;
+    const isFirstTourCard = !firstTourCardMarked;
+    if (isFirstTourCard) firstTourCardMarked = true;
     const active = activeTarget?.kind === 'article' && activeTarget.id === String(art.id);
     const inBasket = isInBasket('article', String(art.id));
+    const parsedDisplay = parseZhitiaoTitle(asText(art.dailyTitle || art.title), { coverPic: art.coverPic });
+    const cleanInlineTitle = parseZhitiaoTitle(asText(art.title), { coverPic: art.coverPic }).inlineText || parsedDisplay.inlineText;
+    const isQuoteCard = !art.coverPic && parsedDisplay.isQuote;
     return (
       <div
         key={art.id}
+        data-tour={isFirstTourCard ? 'first-feed-card' : undefined}
         onMouseEnter={() => api.prefetchTarget({ kind: 'article', id: String(art.id) })}
         onTouchStart={() => api.prefetchTarget({ kind: 'article', id: String(art.id) })}
-        onClick={() => onOpenTarget({ kind: 'article', id: String(art.id), title: art.title, subtitle: art.subtitle, coverPic: art.coverPic })}
+        onClick={() => onOpenTarget({ kind: 'article', id: String(art.id), title: cleanInlineTitle, subtitle: art.subtitle, coverPic: art.coverPic })}
         className={`bg-white rounded-2xl p-4 border transition cursor-pointer group ${
           active ? 'border-[#C3241E] ring-1 ring-[#C3241E]/20 shadow-sm' : 'border-[#EBE8E0] hover:border-[#D5CFC0] hover:shadow-sm'
         }`}
       >
         <div className="flex gap-3.5 items-stretch">
           <div className="flex-1 min-w-0 flex flex-col">
-            {asText(art.cardTitle) && (
+            {asText(art.cardTitle) ? (
               <div className="mb-2">
                 <span
                   className={`zt-ribbon whitespace-nowrap px-3 py-0.5 text-[11px] font-medium ${
@@ -355,10 +378,22 @@ export const HomePage: React.FC<Props> = ({
                   {asText(art.cardTitle)}
                 </span>
               </div>
+            ) : isQuoteCard ? (
+              <div className="mb-2">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FAF5E8] text-[#9A6E1C] text-[10px] font-medium">
+                  <Sparkles className="w-3 h-3 text-[#D3AF66]" /> 名言金句
+                </span>
+              </div>
+            ) : null}
+            {isQuoteCard ? (
+              <h3 className="font-serif-zt font-bold text-[17px] leading-relaxed text-[#1F1E1B] whitespace-pre-line group-hover:text-[#C3241E] transition">
+                {parsedDisplay.multilineText}
+              </h3>
+            ) : (
+              <h3 className="font-serif-zt font-bold text-[17px] leading-snug text-[#1F1E1B] line-clamp-3 group-hover:text-[#C3241E] transition">
+                {parsedDisplay.inlineText}
+              </h3>
             )}
-            <h3 className="font-serif-zt font-bold text-[17px] leading-snug text-[#1F1E1B] line-clamp-3 group-hover:text-[#C3241E] transition">
-              {asText(art.dailyTitle || art.title)}
-            </h3>
             {asText(art.briefIntroduction || art.subtitle) && (
               <div className="mt-2.5 p-2.5 rounded-xl bg-[#F8F7F4]">
                 <p className="text-xs text-[#6E6B64] leading-relaxed line-clamp-3">
@@ -369,12 +404,17 @@ export const HomePage: React.FC<Props> = ({
             <div className="mt-auto pt-3 flex items-center justify-between gap-2 text-[11px] text-[#9A968C]">
               <span className="truncate min-w-0">
                 {art._streamDate ? `${art._streamDate} · ` : ''}
-                {art.concernCount ? `${fmtCount(art.concernCount)}人收藏` : asText(art.author, '纸条精选')}
+                {isQuoteCard && asText(art.author) && asText(art.author) !== '纸条君'
+                  ? `—— ${asText(art.author)}${art.concernCount ? ` · ${fmtCount(art.concernCount)}人收藏` : ''}`
+                  : art.concernCount
+                  ? `${fmtCount(art.concernCount)}人收藏`
+                  : asText(art.author, '纸条精选')}
               </span>
               <button
+                data-tour={isFirstTourCard ? 'first-card-basket-btn' : undefined}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onToggleBasket({ kind: 'article', id: String(art.id), title: art.title, subtitle: art.subtitle, coverPic: art.coverPic });
+                  onToggleBasket({ kind: 'article', id: String(art.id), title: cleanInlineTitle, subtitle: art.subtitle, coverPic: art.coverPic });
                 }}
                 className={`shrink-0 whitespace-nowrap px-2 py-0.5 rounded-full text-[11px] flex items-center gap-1 cursor-pointer transition ${
                   inBasket ? 'bg-[#1F1E1B] text-white' : 'bg-[#F2F0EA] text-[#55524B] hover:bg-[#FCEAEA] hover:text-[#C3241E]'
@@ -621,7 +661,13 @@ export const HomePage: React.FC<Props> = ({
                       const all = [customDayData.themeArticle, ...(customDayData.hotArticleList || [])].filter((a) => a && a.id);
                       for (const a of all) {
                         if (!isInBasket('article', String(a.id))) {
-                          onToggleBasket({ kind: 'article', id: String(a.id), title: a.title, subtitle: a.subtitle, coverPic: a.coverPic });
+                          onToggleBasket({
+                            kind: 'article',
+                            id: String(a.id),
+                            title: parseZhitiaoTitle(a.title, { coverPic: a.coverPic }).inlineText || a.title,
+                            subtitle: a.subtitle,
+                            coverPic: a.coverPic,
+                          });
                         }
                       }
                     }}
@@ -664,29 +710,32 @@ export const HomePage: React.FC<Props> = ({
                 {(activeDay?.hotArticleList || []).map((a: any) => renderArticleDailyCard(a, false))}
 
                 {/* Daily Quote Card */}
-                {activeDay?.sentenceArticle && (
-                  <div
-                    onClick={() =>
-                      onOpenTarget({
-                        kind: 'article',
-                        id: String(activeDay.sentenceArticle.id),
-                        title: String(activeDay.sentenceArticle.title || '').replace(/\|/g, ' '),
-                      })
-                    }
-                    className="bg-white rounded-2xl p-5 border border-[#EBE8E0] hover:border-[#D5CFC0] cursor-pointer transition"
-                  >
-                    <p className="text-xs text-[#8C887E] mb-3 flex items-center gap-1.5">
-                      <Sparkles className="w-3.5 h-3.5 text-[#D3AF66]" /> 每日一句
-                    </p>
-                    <p className="font-serif-zt text-lg sm:text-xl font-bold leading-relaxed text-[#1F1E1B] whitespace-pre-line">
-                      {String(activeDay.sentenceArticle.title || '').replace(/\|/g, '\n')}
-                    </p>
-                    <div className="mt-4 flex items-center justify-between text-xs text-[#8C887E]">
-                      <span>{activeDay.sentenceArticle.concernCount ? `${fmtCount(activeDay.sentenceArticle.concernCount)}人收藏` : ''}</span>
-                      <span className="font-serif-zt">—— {activeDay.sentenceArticle.author || '佚名'}</span>
+                {activeDay?.sentenceArticle && (() => {
+                  const sq = parseZhitiaoTitle(activeDay.sentenceArticle.title, { forceQuote: true });
+                  return (
+                    <div
+                      onClick={() =>
+                        onOpenTarget({
+                          kind: 'article',
+                          id: String(activeDay.sentenceArticle.id),
+                          title: sq.inlineText,
+                        })
+                      }
+                      className="bg-white rounded-2xl p-5 border border-[#EBE8E0] hover:border-[#D5CFC0] cursor-pointer transition"
+                    >
+                      <p className="text-xs text-[#8C887E] mb-3 flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-[#D3AF66]" /> 每日一句
+                      </p>
+                      <p className="font-serif-zt text-lg sm:text-xl font-bold leading-relaxed text-[#1F1E1B] whitespace-pre-line">
+                        {sq.multilineText}
+                      </p>
+                      <div className="mt-4 flex items-center justify-between text-xs text-[#8C887E]">
+                        <span>{activeDay.sentenceArticle.concernCount ? `${fmtCount(activeDay.sentenceArticle.concernCount)}人收藏` : ''}</span>
+                        <span className="font-serif-zt">—— {activeDay.sentenceArticle.author || '佚名'}</span>
+                      </div>
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
 
               {/* 每日摘抄 */}
@@ -701,8 +750,8 @@ export const HomePage: React.FC<Props> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     {dailyExtracts.slice(0, 6).map((ex: any, idx: number) => {
                       const inner = ex && typeof ex.content === 'object' && ex.content !== null ? ex.content : ex;
-                      const quoteText = asText(inner?.content || inner?.title).replace(/\|/g, '\n');
-                      const credit = asText(inner?.author || inner?.source || inner?.title, '纸条摘抄');
+                      const quoteText = formatQuoteMultiline(asText(inner?.content || inner?.title));
+                      const credit = parseZhitiaoTitle(asText(inner?.author || inner?.source || inner?.title, '纸条摘抄')).inlineText;
                       const targetId = inner?.targetId || ex?.articleId;
                       if (!quoteText) return null;
                       return (
@@ -713,12 +762,14 @@ export const HomePage: React.FC<Props> = ({
                             onOpenTarget({
                               kind: 'article',
                               id: String(targetId),
-                              title: asText(inner?.title) || quoteText.replace(/\n/g, ' ').slice(0, 36),
+                              title:
+                                parseZhitiaoTitle(asText(inner?.title), { forceQuote: true }).inlineText ||
+                                parseZhitiaoTitle(quoteText, { forceQuote: true }).inlineText.slice(0, 36),
                             })
                           }
                           className="bg-white rounded-2xl p-4 border border-[#EBE8E0] hover:border-[#C3241E]/40 cursor-pointer transition flex flex-col justify-between"
                         >
-                          <p className="font-serif-zt text-sm leading-relaxed text-[#2C2A26] line-clamp-3 whitespace-pre-line">
+                          <p className="font-serif-zt text-sm leading-relaxed text-[#2C2A26] line-clamp-4 whitespace-pre-line">
                             {quoteText}
                           </p>
                           <div className="mt-3 flex items-center justify-between text-[11px] text-[#8C887E]">
@@ -912,21 +963,26 @@ export const HomePage: React.FC<Props> = ({
                 }
                 if (entry.article) {
                   const a = entry.article;
+                  const isFirstFanwenCard = !firstTourCardMarked;
+                  if (isFirstFanwenCard) firstTourCardMarked = true;
                   const inBasket = isInBasket('article', String(a.id));
+                  const cleanTitle = parseZhitiaoTitle(a.title, { coverPic: a.coverPic }).inlineText || a.title;
                   return (
                     <div
                       key={`a-${a.id}-${i}`}
+                      data-tour={isFirstFanwenCard ? 'first-feed-card' : undefined}
                       onMouseEnter={() => api.prefetchTarget({ kind: 'article', id: String(a.id) })}
                       onTouchStart={() => api.prefetchTarget({ kind: 'article', id: String(a.id) })}
-                      onClick={() => onOpenTarget({ kind: 'article', id: String(a.id), title: a.title, subtitle: a.subtitle })}
+                      onClick={() => onOpenTarget({ kind: 'article', id: String(a.id), title: cleanTitle, subtitle: a.subtitle })}
                       className="bg-white rounded-2xl p-4 border border-[#EBE8E0] hover:border-[#C3241E]/40 cursor-pointer transition"
                     >
                       <div className="flex items-start justify-between gap-2">
-                        <h3 className="font-serif-zt font-bold text-base text-[#1F1E1B]">{a.title}</h3>
+                        <h3 className="font-serif-zt font-bold text-base text-[#1F1E1B]">{cleanTitle}</h3>
                         <button
+                          data-tour={isFirstFanwenCard ? 'first-card-basket-btn' : undefined}
                           onClick={(e) => {
                             e.stopPropagation();
-                            onToggleBasket({ kind: 'article', id: String(a.id), title: a.title, subtitle: a.subtitle });
+                            onToggleBasket({ kind: 'article', id: String(a.id), title: cleanTitle, subtitle: a.subtitle });
                           }}
                           className={`shrink-0 px-2 py-0.5 rounded-full text-[11px] cursor-pointer ${
                             inBasket ? 'bg-[#1F1E1B] text-white' : 'bg-[#F2F0EA] text-[#666]'

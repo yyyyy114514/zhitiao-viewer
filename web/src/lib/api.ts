@@ -1,33 +1,44 @@
 import type {
+  AdvancedSearchParams,
+  AdvancedSearchResponse,
   ArticleDetail,
   BootstrapConfig,
   ContentKind,
-  DownloadJobStatus,
   PostDetail,
+  SearchFacetsResponse,
   TopicDetail,
 } from '../types';
 
-const VISITOR_TOKEN_KEY = 'zt_visitor_token';
-const ADMIN_TOKEN_KEY = 'zt_admin_token';
+// Scrub any legacy Web Storage tokens from earlier versions; browser auth relies exclusively on HttpOnly SameSite=Strict cookies
+try {
+  if (typeof localStorage !== 'undefined') localStorage.removeItem('zt_visitor_token');
+  if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem('zt_admin_token');
+} catch {}
 
 export function getVisitorToken(): string {
-  try { return localStorage.getItem(VISITOR_TOKEN_KEY) || ''; } catch { return ''; }
+  return '';
 }
-export function setVisitorToken(t: string) {
+export function setVisitorToken(_t: string) {
   try {
-    if (t) localStorage.setItem(VISITOR_TOKEN_KEY, t);
-    else localStorage.removeItem(VISITOR_TOKEN_KEY);
+    if (typeof localStorage !== 'undefined') localStorage.removeItem('zt_visitor_token');
   } catch {}
 }
 
 export function getAdminToken(): string {
-  try { return sessionStorage.getItem(ADMIN_TOKEN_KEY) || ''; } catch { return ''; }
+  return '';
 }
-export function setAdminToken(t: string) {
+export function setAdminToken(_t: string) {
   try {
-    if (t) sessionStorage.setItem(ADMIN_TOKEN_KEY, t);
-    else sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+    if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem('zt_admin_token');
   } catch {}
+}
+
+export function isAdminAuthedHint(): boolean {
+  try {
+    return Boolean(typeof window !== 'undefined' && (window as any).__ZT_ADMIN_AUTOLOGIN__);
+  } catch {
+    return false;
+  }
 }
 
 export class ApiError extends Error {
@@ -48,13 +59,6 @@ async function request<T>(url: string, opts: RequestInit & { isAdmin?: boolean }
   };
   if (opts.body && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
-  }
-  if (opts.isAdmin) {
-    const tk = getAdminToken();
-    if (tk) headers['X-Admin-Token'] = tk;
-  } else {
-    const vtk = getVisitorToken();
-    if (vtk) headers['X-Visitor-Token'] = vtk;
   }
 
   const res = await fetch(url, { ...opts, headers, credentials: 'same-origin' });
@@ -116,11 +120,8 @@ export const api = {
   },
 
   homeInit: () => requestCached<{ daily: any; extracts: any[]; hot: any }>('/api/v1/home-init', LIST_TTL_MS),
-  daily: () => requestCached<any>('/api/v1/daily', LIST_TTL_MS),
   dailyByDate: (date: string) => requestCached<any>(`/api/v1/daily/by-date?date=${encodeURIComponent(date)}`, LIST_TTL_MS),
   dailyStream: (page = 1, size = 12) => requestCached<{ page: number; hasMore: boolean; list: any[] }>(`/api/v1/daily/stream?page=${page}&size=${size}`, LIST_TTL_MS),
-  dailyHot: (page = 1, size = 10) => requestCached<any>(`/api/v1/daily/hot?page=${page}&size=${size}`, LIST_TTL_MS),
-  dailyExtracts: () => requestCached<any[]>('/api/v1/daily/extracts', LIST_TTL_MS),
 
   discover: () => requestCached<any>('/api/v1/discover', LIST_TTL_MS),
   discoverFeed: (channel = 'featured', page = 1, size = 18, grade = '2') =>
@@ -133,11 +134,6 @@ export const api = {
       `/api/v1/fanwen?filter=${encodeURIComponent(filter)}&page=${page}&tabId=${encodeURIComponent(tabId)}${/^[123]$/.test(grade) ? `&grade=${grade}` : ''}`,
       LIST_TTL_MS
     ),
-  fanwenTabs: () => requestCached<any[]>('/api/v1/fanwen/tabs', DETAIL_TTL_MS),
-  fanwenList: (source: 'composition' | 'realQuestion' | 'skill') =>
-    requestCached<any[]>(`/api/v1/fanwen/list?source=${source}`, LIST_TTL_MS),
-  fanwenMaterial: (requestCode: string, page = 1, size = 12) =>
-    requestCached<any[]>(`/api/v1/fanwen/material?requestCode=${encodeURIComponent(requestCode)}&page=${page}&size=${size}`, LIST_TTL_MS),
   fanwenSearch: (word: string, page = 1) =>
     requestCached<any>(`/api/v1/fanwen/search?word=${encodeURIComponent(word)}&page=${page}`, LIST_TTL_MS),
 
@@ -151,6 +147,12 @@ export const api = {
     requestCached<any>(`/api/v1/archive/search?q=${encodeURIComponent(q)}&kind=${encodeURIComponent(kind)}&limit=${limit}&offset=${offset}`, LIST_TTL_MS),
   archiveRecent: (kind = '', limit = 24) =>
     requestCached<any>(`/api/v1/archive/recent?kind=${encodeURIComponent(kind)}&limit=${limit}`, LIST_TTL_MS),
+  searchFacets: () => requestCached<SearchFacetsResponse>('/api/v1/search/facets', LIST_TTL_MS),
+  advancedSearch: (params: AdvancedSearchParams) =>
+    request<AdvancedSearchResponse>('/api/v1/search/advanced', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }),
 
   article: (id: string) => requestCached<ArticleDetail>(`/api/v1/article/${encodeURIComponent(id)}`, DETAIL_TTL_MS),
   articleAudio: (id: string) =>
@@ -175,6 +177,39 @@ export const api = {
     requestCached(url, DETAIL_TTL_MS).catch(() => {});
   },
 
+  prefetchBatch: (items: Array<{ kind: ContentKind; id: string }>) => {
+    const urls: string[] = [];
+    const seen = new Set<string>();
+    const now = Date.now();
+    for (const t of items) {
+      if (!t?.id) continue;
+      const url =
+        t.kind === 'article'
+          ? `/api/v1/article/${encodeURIComponent(t.id)}`
+          : t.kind === 'post'
+          ? `/api/v1/post/${encodeURIComponent(t.id)}`
+          : `/api/v1/topic/${encodeURIComponent(t.id)}`;
+      if (seen.has(url)) continue;
+      const hit = GET_CACHE.get(url);
+      if ((hit && hit.exp > now) || IN_FLIGHT.has(url)) continue;
+      seen.add(url);
+      urls.push(url);
+      if (urls.length >= 24) break;
+    }
+    if (!urls.length) return;
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(3, urls.length) }, async () => {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= urls.length) break;
+        try {
+          await requestCached(urls[idx], DETAIL_TTL_MS);
+        } catch {}
+      }
+    });
+    Promise.all(workers).catch(() => {});
+  },
+
   collections: (categoryId = '1') => requestCached<any[]>(`/api/v1/collections?categoryId=${encodeURIComponent(categoryId)}`, LIST_TTL_MS),
   collectionCategories: (grade?: string) =>
     requestCached<any[]>(`/api/v1/collections/categories${grade && /^[123]$/.test(grade) ? `?grade=${grade}` : ''}`, DETAIL_TTL_MS),
@@ -195,23 +230,8 @@ export const api = {
   flashcards: () => requestCached<any[]>('/api/v1/flashcards', LIST_TTL_MS),
   flashcardDetail: (id: string) => requestCached<any>(`/api/v1/flashcards/${encodeURIComponent(id)}`, DETAIL_TTL_MS),
 
-  createDownloadJob: (payload: {
-    scope: 'collection' | 'monthly' | 'basket';
-    id?: string;
-    title?: string;
-    items?: Array<{ kind: ContentKind; id: string }>;
-    formats?: string[];
-    includeImages?: boolean;
-  }) =>
-    request<{ ok: boolean; jobId: string; status: string }>('/api/v1/download-jobs', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-  getDownloadJob: (jobId: string) => request<DownloadJobStatus>(`/api/v1/download-jobs/${jobId}`),
-
   // Self-use gated endpoints
   selfFavorites: (page = 1) => request<any>(`/api/v1/self/favorites?page=${page}`),
-  selfAiConfig: () => request<any>('/api/v1/self/ai-config'),
   selfAiImage: (userPrompt: string, styleId?: number | string) =>
     request<any>('/api/v1/self/ai-image', { method: 'POST', body: JSON.stringify({ userPrompt, styleId }) }),
 };
@@ -243,8 +263,6 @@ export const adminApi = {
     deviceProfile?: Record<string, string>;
     probe?: boolean;
   }) => request<any>('/api/admin/zt-auth/save-profile', { method: 'POST', body: JSON.stringify(payload), isAdmin: true }),
-  ztSetToken: (token: string, encryptUserId: string) =>
-    request<any>('/api/admin/zt-auth/token', { method: 'POST', body: JSON.stringify({ token, encryptUserId }), isAdmin: true }),
   ztSmsSend: (mobile: string) =>
     request<any>('/api/admin/zt-auth/sms-send', { method: 'POST', body: JSON.stringify({ mobile }), isAdmin: true }),
   ztSmsLogin: (mobile: string, code: string) =>
@@ -254,6 +272,7 @@ export const adminApi = {
   ztPasswordSet: (mobile: string, code: string, newPassword: string) =>
     request<any>('/api/admin/zt-auth/password-set', { method: 'POST', body: JSON.stringify({ mobile, code, newPassword }), isAdmin: true }),
   ztRefresh: () => request<any>('/api/admin/zt-auth/refresh', { method: 'POST', isAdmin: true }),
+  ztLogout: () => request<{ ok: boolean }>('/api/admin/zt-auth/logout', { method: 'POST', isAdmin: true }),
 
   getThrottle: () => request<any>('/api/admin/throttle', { isAdmin: true }),
   setThrottle: (patch: any) =>

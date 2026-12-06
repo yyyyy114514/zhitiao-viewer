@@ -296,6 +296,13 @@ async function sendHttp2OrHttps(urlStr, method, headers, bodyBuf, opt = {}) {
       reject(err);
     });
 
+    req.on('close', () => {
+      if (settled) return;
+      settled = true;
+      releaseStream();
+      reject(new Error('h2_stream_closed'));
+    });
+
     if (bodyBuf) req.write(bodyBuf);
     req.end();
   });
@@ -371,7 +378,8 @@ function throttle(minIntervalMs, opt = {}) {
         err.code = 503;
         throw err;
       }
-      const floor = Math.max(50, Number(minIntervalMs || 0));
+      const adaptiveBackoff = LIMITER.cur > LIMITER.base ? Math.min(900, Math.round((LIMITER.cur - LIMITER.base) * 0.35)) : 0;
+      const floor = Math.round(Math.max(50, Number(minIntervalMs || 0), adaptiveBackoff) * (nightFactorAt() > 1 ? 1.25 : 1));
       const wait = _lastPrioAt + floor - Date.now();
       if (wait > 0) await new Promise((r) => setTimeout(r, wait));
       _lastPrioAt = Date.now();
@@ -519,6 +527,10 @@ class ZhitiaoClient {
     });
   }
 
+  _effectiveEncUid() {
+    return this.encryptUserId || '0';
+  }
+
   updateDeviceProfile(profile = {}) {
     if (!profile || typeof profile !== 'object') return;
     if (profile.visitorId) this.visitorId = String(profile.visitorId).trim();
@@ -530,7 +542,7 @@ class ZhitiaoClient {
     if (profile.specialVersion) this.specialVersion = String(profile.specialVersion).trim();
     if (profile.version && String(profile.version).trim() !== this.version) {
       this.version = String(profile.version).trim();
-      this.secret = md5(this.encryptUserId + this.version + this.identity + this.salt);
+      this.secret = md5(this._effectiveEncUid() + this.version + this.identity + this.salt);
     }
   }
 
@@ -547,7 +559,7 @@ class ZhitiaoClient {
       this.userIdPlain = String(userId);
       this.encryptUserId = encodeUserId(userId);
     }
-    this.secret = md5(this.encryptUserId + this.version + this.identity + this.salt);
+    this.secret = md5(this._effectiveEncUid() + this.version + this.identity + this.salt);
   }
 
   cookie() {
@@ -569,6 +581,7 @@ class ZhitiaoClient {
   }
 
   request(reqPath, { method = 'GET', params = null, body = null, extraHeaders = {}, refererPath = '', priority = false, retries = null } = {}) {
+    const effUid = this._effectiveEncUid();
     const payload = method === 'GET' ? params : body;
     let encryptData = '';
     if (payload && Object.keys(payload).length > 0) {
@@ -576,7 +589,7 @@ class ZhitiaoClient {
     }
     const sign = encryptData
       ? md5(encryptData + this.salt)
-      : md5(this.version + this.encryptUserId + this.identity + this.salt);
+      : md5(this.version + effUid + this.identity + this.salt);
 
     let url = this.base + reqPath;
     const effectiveReferer = refererPath || inferH5RefererPath(reqPath);
@@ -600,7 +613,7 @@ class ZhitiaoClient {
     };
     if (method !== 'GET') headers.Origin = this.base;
     if (this.specialVersion) headers.version = this.specialVersion;
-    if (this.encryptUserId) headers.encryptuserid = this.encryptUserId;
+    headers.encryptuserid = effUid;
     if (this.token) headers.token = this.token;
     if (this.visitorId) headers.encryptvisitoruserid = this.visitorId;
     Object.assign(headers, extraHeaders);
@@ -635,7 +648,11 @@ class ZhitiaoClient {
         reportResult(true);
         return res;
       }
+      if (res.status === 401 || res.status === 403 || (res.status >= 400 && res.status < 500 && text.startsWith('{'))) {
+        return res;
+      }
       if (res.status === 200 && text.length === 0 && priority) {
+        reportResult(false);
         last = { error: 'empty_body', status: 200, snippet: '' };
         if (i < maxRetries) await new Promise((r) => setTimeout(r, 150));
         continue;

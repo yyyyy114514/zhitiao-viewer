@@ -13,17 +13,24 @@ import {
   Calendar,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
+  ChevronUp,
+  FileText,
 } from 'lucide-react';
-import type { ExposureMap, ReaderTarget } from '../types';
+import type { BasketFormat, ExposureMap, ReaderPrefs, ReaderTarget } from '../types';
 import { api } from '../lib/api';
+import type { ClientBundleRequest } from '../lib/clientBundler';
 import { asText } from '../lib/safeText';
-import { toChinaDateString } from '../lib/gradeFilter';
+import { filterAndRankByGrade, filterPlansByGrade, normalizeGrade, toChinaDateString } from '../lib/gradeFilter';
 import { handleImgError, mediaSrc, mediaThumbSrc } from '../lib/mediaUrl';
+import { formatZhitiaoInlineTitle } from '../lib/quoteFormat';
 import { useInfiniteScroll } from '../lib/useInfiniteScroll';
 
 interface Props {
   exposure: ExposureMap;
   grade?: string;
+  prefs: ReaderPrefs;
+  onUpdatePrefs: (next: ReaderPrefs) => void;
   initialTab?: 'collections' | 'monthly' | 'plans' | 'flashcards';
   initialCollectionId?: string | null;
   initialMonthlyId?: string | null;
@@ -31,7 +38,7 @@ interface Props {
   isInBasket: (kind: ReaderTarget['kind'], id: string) => boolean;
   onToggleBasket: (item: { kind: ReaderTarget['kind']; id: string; title: string; subtitle?: string; coverPic?: string }) => void;
   onOpenTarget: (t: ReaderTarget) => void;
-  onStartBatchJob: (jobId: string) => void;
+  onStartClientBundle: (req: ClientBundleRequest) => void;
 }
 
 function shiftGuideMonth(ym: string, delta: number, maxYm: string): string {
@@ -45,6 +52,9 @@ function shiftGuideMonth(ym: string, delta: number, maxYm: string): string {
 
 export const LibraryPage: React.FC<Props> = ({
   exposure,
+  grade,
+  prefs,
+  onUpdatePrefs,
   initialTab = 'collections',
   initialCollectionId,
   initialMonthlyId,
@@ -52,11 +62,12 @@ export const LibraryPage: React.FC<Props> = ({
   isInBasket,
   onToggleBasket,
   onOpenTarget,
-  onStartBatchJob,
+  onStartClientBundle,
 }) => {
+  const activeGrade = normalizeGrade(grade || 'all');
   const todayYm = useMemo(() => toChinaDateString(Date.now()).slice(0, 7), []);
   const [tab, setTab] = useState<'collections' | 'monthly' | 'plans' | 'flashcards'>(initialTab);
-  const [monFilter, setMonFilter] = useState<'all' | '2' | '1'>('all');
+  const [monFilter, setMonFilter] = useState<'all' | '2' | '1' | '3'>(() => activeGrade);
 
   // Collections
   const [categories, setCategories] = useState<any[]>([]);
@@ -85,7 +96,21 @@ export const LibraryPage: React.FC<Props> = ({
   const [selectedFc, setSelectedFc] = useState<any>(null);
 
   const [loading, setLoading] = useState(false);
-  const [packBusy, setPackBusy] = useState(false);
+  const [packPanelKey, setPackPanelKey] = useState<string>('');
+  const [bundleIncludeImages, setBundleIncludeImages] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    return /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(window.location.hostname);
+  });
+
+  const selectedFormats: BasketFormat[] =
+    prefs.basketFormats && prefs.basketFormats.length > 0 ? prefs.basketFormats : ['pdf', 'md', 'html'];
+
+  const toggleBundleFormat = (fmt: BasketFormat) => {
+    const exists = selectedFormats.includes(fmt);
+    if (exists && selectedFormats.length === 1) return;
+    const next = exists ? selectedFormats.filter((f) => f !== fmt) : [...selectedFormats, fmt];
+    onUpdatePrefs({ ...prefs, basketFormats: next });
+  };
 
   useEffect(() => {
     if (initialCollectionId) {
@@ -102,16 +127,20 @@ export const LibraryPage: React.FC<Props> = ({
   }, [initialMonthlyId]);
 
   useEffect(() => {
-    if (tab === 'collections' && exposure.collections && categories.length === 0) {
+    setMonFilter(activeGrade);
+  }, [activeGrade]);
+
+  useEffect(() => {
+    if (tab === 'collections' && exposure.collections) {
       api
-        .collectionCategories()
+        .collectionCategories(activeGrade === 'all' ? undefined : activeGrade)
         .then((r) => {
           const list = Array.isArray(r) ? r : [];
           setCategories(list);
         })
         .catch(() => {});
     }
-  }, [tab, exposure.collections, categories.length]);
+  }, [tab, exposure.collections, activeGrade]);
 
   useEffect(() => {
     if (tab !== 'collections' || !exposure.collections || selectedColId) return;
@@ -120,7 +149,9 @@ export const LibraryPage: React.FC<Props> = ({
   }, [tab, catId, selectedColId, exposure.collections]);
 
   useEffect(() => {
+    setPackPanelKey('');
     if (!selectedColId) return;
+    let alive = true;
     setLoading(true);
     setColDetail(null);
     setColContents([]);
@@ -129,23 +160,54 @@ export const LibraryPage: React.FC<Props> = ({
       api.collectionContents(selectedColId, 1).catch(() => null),
     ])
       .then(([d, c]) => {
+        if (!alive) return;
         setColDetail(d);
         setColContents(c?.list || []);
         setColPage(1);
         setColPages(Number(c?.pages || 1));
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
   }, [selectedColId]);
 
   useEffect(() => {
+    setPackPanelKey('');
     if (tab !== 'monthly' || !exposure.monthly) return;
+    let alive = true;
     if (selectedMonId) {
       setLoading(true);
-      api.monthlyDetail(selectedMonId).then(setMonDetail).catch(() => setMonDetail(null)).finally(() => setLoading(false));
+      api
+        .monthlyDetail(selectedMonId)
+        .then((d) => {
+          if (alive) setMonDetail(d);
+        })
+        .catch(() => {
+          if (alive) setMonDetail(null);
+        })
+        .finally(() => {
+          if (alive) setLoading(false);
+        });
     } else {
       setLoading(true);
-      api.monthlyList(monFilter).then((r) => setMonthlies(r?.list || [])).catch(() => setMonthlies([])).finally(() => setLoading(false));
+      api
+        .monthlyList(monFilter)
+        .then((r) => {
+          if (alive) setMonthlies(r?.list || []);
+        })
+        .catch(() => {
+          if (alive) setMonthlies([]);
+        })
+        .finally(() => {
+          if (alive) setLoading(false);
+        });
     }
+    return () => {
+      alive = false;
+    };
   }, [tab, monFilter, selectedMonId, exposure.monthly]);
 
   useEffect(() => {
@@ -188,28 +250,118 @@ export const LibraryPage: React.FC<Props> = ({
     rootMargin: '420px',
   });
 
-  const triggerZipBundle = async (scope: 'collection' | 'monthly', id: string, title: string) => {
-    if (packBusy) return;
-    setPackBusy(true);
-    try {
-      const r = await api.createDownloadJob({
-        scope,
-        id,
-        title,
-        formats: ['md', 'html', 'txt'],
-        includeImages: true,
-      });
-      onStartBatchJob(r.jobId);
-    } catch (e: any) {
-      alert(e?.message || '提交打包任务失败');
-    } finally {
-      setPackBusy(false);
-    }
+  const triggerClientBundle = (scope: 'collection' | 'monthly', id: string, title: string, output: 'zip' | 'pdf') => {
+    setPackPanelKey('');
+    onStartClientBundle({
+      scope,
+      ...(scope === 'collection' ? { collectionId: id } : { monthlyId: id }),
+      title,
+      output,
+      formats: output === 'pdf' ? ['pdf'] : selectedFormats,
+      includeImages: bundleIncludeImages,
+      fontId: prefs.fontFamily,
+    });
   };
 
+  const renderFormatPickerPanel = (scope: 'collection' | 'monthly', id: string, title: string) => (
+    <div data-tour="collection-pack-panel" className="mt-3 pt-3 border-t border-[#F0EDE6] space-y-2.5">
+      <div className="flex items-center justify-between gap-2 flex-wrap text-[11px]">
+        <span className="font-semibold text-[#3A3832]">先选择需要打包的格式（纯客户端生成，服务器不保存）</span>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => onUpdatePrefs({ ...prefs, basketFormats: ['pdf'] })}
+            className="text-[#C3241E] hover:underline font-medium cursor-pointer"
+          >
+            仅选 PDF
+          </button>
+          <button
+            type="button"
+            onClick={() => onUpdatePrefs({ ...prefs, basketFormats: ['mp3'] })}
+            className="text-[#9A6E1C] hover:underline font-medium cursor-pointer"
+          >
+            仅选听书
+          </button>
+          <button
+            type="button"
+            onClick={() => onUpdatePrefs({ ...prefs, basketFormats: ['pdf', 'mp3', 'md', 'html', 'txt'] })}
+            className="text-[#76736B] hover:text-[#1F1E1B] cursor-pointer"
+          >
+            全选
+          </button>
+        </div>
+      </div>
+      <div className="grid grid-cols-5 gap-1.5">
+        {(
+          [
+            ['pdf', 'PDF'],
+            ['mp3', '听书MP3'],
+            ['md', 'MD'],
+            ['html', 'HTML'],
+            ['txt', 'TXT'],
+          ] as Array<[BasketFormat, string]>
+        ).map(([fmt, label]) => {
+          const active = selectedFormats.includes(fmt);
+          return (
+            <button
+              key={fmt}
+              type="button"
+              onClick={() => toggleBundleFormat(fmt)}
+              className={`py-1.5 px-1.5 rounded-lg text-[11px] font-medium border cursor-pointer transition whitespace-nowrap ${
+                active
+                  ? fmt === 'mp3'
+                    ? 'bg-[#FAF5E8] border-[#B87D14] text-[#8A6118]'
+                    : 'bg-[#FCEAEA] border-[#C3241E] text-[#C3241E]'
+                  : 'bg-[#FAF9F6] border-[#E5E1D6] text-[#6E6B64] hover:border-[#C3241E]/40'
+              }`}
+            >
+              {active ? '✓ ' : ''}
+              {label}
+            </button>
+          );
+        })}
+      </div>
+      {selectedFormats.includes('mp3') && (
+        <p className="text-[10px] text-[#8A6118] leading-snug">
+          已勾选听书音频：将自动打包附带官方真人精读 MP3 的文章（无官方录音篇目自动跳过）。
+        </p>
+      )}
+      <label className="flex items-center gap-2 text-[11px] text-[#5E5B54] cursor-pointer select-none">
+        <input
+          type="checkbox"
+          checked={bundleIncludeImages}
+          onChange={(e) => setBundleIncludeImages(e.target.checked)}
+          className="accent-[#C3241E] rounded"
+        />
+        <span>包含文章配图（关闭可极速纯享排版）</span>
+      </label>
+      <div className="flex items-center gap-2 flex-wrap">
+        <button
+          type="button"
+          onClick={() => triggerClientBundle(scope, id, title, 'zip')}
+          className="px-3.5 py-2 rounded-full bg-[#C3241E] hover:bg-[#A81D18] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
+        >
+          <FolderArchive className="w-3.5 h-3.5" />
+          打包 ZIP（{selectedFormats.map((f) => (f === 'mp3' ? 'MP3' : f.toUpperCase())).join(' + ')}）
+        </button>
+        <button
+          type="button"
+          onClick={() => triggerClientBundle(scope, id, title, 'pdf')}
+          className="px-3.5 py-2 rounded-full bg-[#FCEAEA] hover:bg-[#F7D4D3] text-[#C3241E] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
+        >
+          <FileText className="w-3.5 h-3.5" />
+          合并为单个 PDF
+        </button>
+      </div>
+    </div>
+  );
+
   const orderedColItems = useMemo(() => (colReverse ? [...colContents].reverse() : colContents), [colContents, colReverse]);
-  const visibleCollections = collections;
-  const visiblePlans = plans;
+  const visibleCollections = useMemo(
+    () => filterAndRankByGrade(collections, activeGrade, (c: any) => `${c?.name || ''} ${c?.subtitle || ''} ${c?.description || ''}`),
+    [collections, activeGrade]
+  );
+  const visiblePlans = useMemo(() => filterPlansByGrade(plans, activeGrade), [plans, activeGrade]);
 
   const monthlyByYear = useMemo(() => {
     const map = new Map<string, any[]>();
@@ -224,7 +376,7 @@ export const LibraryPage: React.FC<Props> = ({
   return (
     <div className="pb-20 md:pb-8">
       {/* Sub-navigation Tabs */}
-      <div className="sticky top-0 z-20 bg-[#F7F6F2]/95 backdrop-blur-sm border-b border-[#EBE8E0] px-4 py-2.5 flex items-center gap-4 overflow-x-auto no-scrollbar">
+      <div data-tour="library-tabs" className="sticky top-0 z-20 bg-[#F7F6F2]/95 backdrop-blur-sm border-b border-[#EBE8E0] px-4 py-2.5 flex items-center gap-4 overflow-x-auto no-scrollbar">
         {exposure.collections && (
           <button
             onClick={() => { setTab('collections'); setSelectedColId(null); }}
@@ -276,37 +428,49 @@ export const LibraryPage: React.FC<Props> = ({
               </button>
 
               {colDetail && (
-                <div className="bg-white rounded-2xl p-4 border border-[#EBE8E0] flex gap-4">
-                  <div className="w-24 sm:w-28 aspect-[3/4] rounded-xl overflow-hidden bg-[#ECEAE3] shrink-0 shadow-sm">
-                    {colDetail.picUrl && (
-                      <img
-                        src={mediaSrc(colDetail.picUrl)}
-                        onError={(e) => handleImgError(e, colDetail.picUrl)}
-                        referrerPolicy="no-referrer"
-                        alt=""
-                        className="w-full h-full object-cover"
-                      />
-                    )}
-                  </div>
-                  <div className="flex-1 min-w-0 flex flex-col">
-                    <h2 className="font-serif-zt font-bold text-lg leading-snug">{colDetail.name}</h2>
-                    <p className="text-xs text-[#8C887E] mt-1">
-                      共 {colDetail.itemCount || colContents.length} 篇 {colDetail.contentUpdateStatus === 1 ? '· 连载中' : '· 已完结'}
-                    </p>
-                    {colDetail.subtitle && <p className="text-xs text-[#6E6B64] mt-2 line-clamp-2">{colDetail.subtitle}</p>}
-                    <div className="mt-auto pt-3 flex items-center gap-2 flex-wrap">
-                      {exposure.batch_download && (
-                        <button
-                          disabled={packBusy}
-                          onClick={() => triggerZipBundle('collection', String(colDetail.id), colDetail.name)}
-                          className="px-3.5 py-2 rounded-full bg-[#C3241E] hover:bg-[#A81D18] text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer transition"
-                        >
-                          {packBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FolderArchive className="w-3.5 h-3.5" />}
-                          一键打包整本合集 ZIP
-                        </button>
+                <div className="bg-white rounded-2xl p-4 border border-[#EBE8E0]">
+                  <div className="flex gap-4">
+                    <div className="w-24 sm:w-28 aspect-[3/4] rounded-xl overflow-hidden bg-[#ECEAE3] shrink-0 shadow-sm">
+                      {colDetail.picUrl && (
+                        <img
+                          src={mediaSrc(colDetail.picUrl)}
+                          onError={(e) => handleImgError(e, colDetail.picUrl)}
+                          referrerPolicy="no-referrer"
+                          alt=""
+                          className="w-full h-full object-cover"
+                        />
                       )}
                     </div>
+                    <div className="flex-1 min-w-0 flex flex-col">
+                      <h2 className="font-serif-zt font-bold text-lg leading-snug">{colDetail.name}</h2>
+                      <p className="text-xs text-[#8C887E] mt-1">
+                        共 {colDetail.itemCount || colContents.length} 篇 {colDetail.contentUpdateStatus === 1 ? '· 连载中' : '· 已完结'}
+                      </p>
+                      {colDetail.subtitle && <p className="text-xs text-[#6E6B64] mt-2 line-clamp-2">{colDetail.subtitle}</p>}
+                      <div className="mt-auto pt-3 flex items-center gap-2 flex-wrap">
+                        {exposure.batch_download && (
+                          <button
+                            type="button"
+                            data-tour="collection-pack-btn"
+                            onClick={() =>
+                              setPackPanelKey((k) => (k === `col:${colDetail.id}` ? '' : `col:${colDetail.id}`))
+                            }
+                            className="px-3.5 py-2 rounded-full bg-[#C3241E] hover:bg-[#A81D18] text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer transition"
+                          >
+                            <FolderArchive className="w-3.5 h-3.5" />
+                            <span>一键打包整本合集</span>
+                            {packPanelKey === `col:${colDetail.id}` ? (
+                              <ChevronUp className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    </div>
                   </div>
+                  {packPanelKey === `col:${colDetail.id}` &&
+                    renderFormatPickerPanel('collection', String(colDetail.id), colDetail.name)}
                 </div>
               )}
 
@@ -332,23 +496,24 @@ export const LibraryPage: React.FC<Props> = ({
                       if (!a?.id) return null;
                       const active = activeTarget?.kind === 'article' && activeTarget.id === String(a.id);
                       const inB = isInBasket('article', String(a.id));
+                      const cleanTitle = formatZhitiaoInlineTitle(asText(a.title), { coverPic: a.coverPic });
                       return (
                         <div
                           key={`${a.id}-${idx}`}
-                          onClick={() => onOpenTarget({ kind: 'article', id: String(a.id), title: a.title, subtitle: a.subtitle, coverPic: a.coverPic })}
+                          onClick={() => onOpenTarget({ kind: 'article', id: String(a.id), title: cleanTitle, subtitle: a.subtitle, coverPic: a.coverPic })}
                           className={`px-4 py-3 flex items-center gap-3 cursor-pointer transition ${
                             active ? 'bg-[#FCEAEA]/50' : 'hover:bg-[#FAF9F6]'
                           }`}
                         >
                           <span className="text-xs font-mono text-[#9A968C] w-6 shrink-0">{String(idx + 1).padStart(2, '0')}</span>
                           <div className="flex-1 min-w-0">
-                            <p className="text-sm font-medium text-[#1F1E1B] line-clamp-1">{asText(a.title)}</p>
+                            <p className="text-sm font-medium text-[#1F1E1B] line-clamp-1">{cleanTitle}</p>
                             {asText(a.subtitle) && <p className="text-xs text-[#76736B] line-clamp-1 mt-0.5">{asText(a.subtitle)}</p>}
                           </div>
                           <button
                             onClick={(e) => {
                               e.stopPropagation();
-                              onToggleBasket({ kind: 'article', id: String(a.id), title: a.title, subtitle: a.subtitle, coverPic: a.coverPic });
+                              onToggleBasket({ kind: 'article', id: String(a.id), title: cleanTitle, subtitle: a.subtitle, coverPic: a.coverPic });
                             }}
                             className={`p-1.5 rounded-full cursor-pointer shrink-0 ${inB ? 'bg-[#1F1E1B] text-[#D3AF66]' : 'bg-[#F2F0EA] text-[#666]'}`}
                           >
@@ -395,9 +560,10 @@ export const LibraryPage: React.FC<Props> = ({
                 <div className="py-16 flex justify-center"><Loader2 className="w-6 h-6 animate-spin text-[#C3241E]" /></div>
               ) : (
                 <div className="grid grid-cols-3 gap-x-3 gap-y-4">
-                  {visibleCollections.map((c: any) => (
+                  {visibleCollections.map((c: any, idx: number) => (
                     <div
                       key={c.id}
+                      data-tour={idx === 0 ? 'first-collection-card' : undefined}
                       onClick={() => setSelectedColId(String(c.id))}
                       className="cursor-pointer group"
                     >
@@ -432,50 +598,64 @@ export const LibraryPage: React.FC<Props> = ({
               </button>
               {monDetail && (
                 <>
-                  <div className="bg-white rounded-2xl p-4 border border-[#EBE8E0] flex gap-4">
-                    <div className="w-24 aspect-[3/4] rounded-xl overflow-hidden bg-[#ECEAE3] shrink-0 shadow-sm">
-                      {monDetail.picUrl && (
-                        <img
-                          src={mediaSrc(monDetail.picUrl)}
-                          onError={(e) => handleImgError(e, monDetail.picUrl)}
-                          referrerPolicy="no-referrer"
-                          alt=""
-                          className="w-full h-full object-cover"
-                        />
-                      )}
-                    </div>
-                    <div className="flex-1 min-w-0 flex flex-col">
-                      <h2 className="font-serif-zt font-bold text-lg">{monDetail.name}</h2>
-                      <p className="text-xs text-[#76736B] mt-1 leading-relaxed whitespace-pre-line">{monDetail.description}</p>
-                      <div className="mt-auto pt-3">
-                        {exposure.batch_download && (
-                          <button
-                            disabled={packBusy}
-                            onClick={() => triggerZipBundle('monthly', String(monDetail.id), monDetail.name)}
-                            className="px-3.5 py-2 rounded-full bg-[#C3241E] hover:bg-[#A81D18] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                          >
-                            {packBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FolderArchive className="w-3.5 h-3.5" />}
-                            一键打包整期月刊 ZIP ({(monDetail.contentList || []).length} 篇)
-                          </button>
+                  <div className="bg-white rounded-2xl p-4 border border-[#EBE8E0]">
+                    <div className="flex gap-4">
+                      <div className="w-24 aspect-[3/4] rounded-xl overflow-hidden bg-[#ECEAE3] shrink-0 shadow-sm">
+                        {monDetail.picUrl && (
+                          <img
+                            src={mediaSrc(monDetail.picUrl)}
+                            onError={(e) => handleImgError(e, monDetail.picUrl)}
+                            referrerPolicy="no-referrer"
+                            alt=""
+                            className="w-full h-full object-cover"
+                          />
                         )}
                       </div>
+                      <div className="flex-1 min-w-0 flex flex-col">
+                        <h2 className="font-serif-zt font-bold text-lg">{monDetail.name}</h2>
+                        <p className="text-xs text-[#76736B] mt-1 leading-relaxed whitespace-pre-line">{monDetail.description}</p>
+                        <div className="mt-auto pt-3">
+                          {exposure.batch_download && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPackPanelKey((k) => (k === `mon:${monDetail.id}` ? '' : `mon:${monDetail.id}`))
+                              }
+                              className="px-3.5 py-2 rounded-full bg-[#C3241E] hover:bg-[#A81D18] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                            >
+                              <FolderArchive className="w-3.5 h-3.5" />
+                              <span>一键打包整期月刊 ({(monDetail.contentList || []).length} 篇)</span>
+                              {packPanelKey === `mon:${monDetail.id}` ? (
+                                <ChevronUp className="w-3.5 h-3.5" />
+                              ) : (
+                                <ChevronDown className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     </div>
+                    {packPanelKey === `mon:${monDetail.id}` &&
+                      renderFormatPickerPanel('monthly', String(monDetail.id), monDetail.name)}
                   </div>
                   <div className="bg-white rounded-2xl border border-[#EBE8E0] divide-y divide-[#F2F0EA]">
-                    {(monDetail.contentList || []).map((a: any, i: number) => (
-                      <div
-                        key={a.id}
-                        onClick={() => onOpenTarget({ kind: 'article', id: String(a.id), title: a.title, subtitle: a.subtitle, coverPic: a.coverPic })}
-                        className="px-4 py-3 flex items-center gap-3 hover:bg-[#FAF9F6] cursor-pointer"
-                      >
-                        <span className="text-xs font-mono text-[#9A968C] w-6 shrink-0">{String(i + 1).padStart(2, '0')}</span>
-                        <div className="flex-1 min-w-0">
-                          <p className="text-sm font-medium line-clamp-1">{a.title}</p>
-                          {a.subtitle && <p className="text-xs text-[#76736B] line-clamp-1">{a.subtitle}</p>}
+                    {(monDetail.contentList || []).map((a: any, i: number) => {
+                      const cleanTitle = formatZhitiaoInlineTitle(asText(a.title), { coverPic: a.coverPic });
+                      return (
+                        <div
+                          key={a.id}
+                          onClick={() => onOpenTarget({ kind: 'article', id: String(a.id), title: cleanTitle, subtitle: a.subtitle, coverPic: a.coverPic })}
+                          className="px-4 py-3 flex items-center gap-3 hover:bg-[#FAF9F6] cursor-pointer"
+                        >
+                          <span className="text-xs font-mono text-[#9A968C] w-6 shrink-0">{String(i + 1).padStart(2, '0')}</span>
+                          <div className="flex-1 min-w-0">
+                            <p className="text-sm font-medium line-clamp-1">{cleanTitle}</p>
+                            {a.subtitle && <p className="text-xs text-[#76736B] line-clamp-1">{a.subtitle}</p>}
+                          </div>
+                          {a.mediaEntityFile && <span className="shrink-0 whitespace-nowrap text-[10px] px-1.5 py-0.5 rounded bg-[#FCEAEA] text-[#C3241E]">有声</span>}
                         </div>
-                        {a.mediaEntityFile && <span className="shrink-0 whitespace-nowrap text-[10px] px-1.5 py-0.5 rounded bg-[#FCEAEA] text-[#C3241E]">有声</span>}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </>
               )}
@@ -487,6 +667,7 @@ export const LibraryPage: React.FC<Props> = ({
                   ['all', '全部'],
                   ['2', '高中'],
                   ['1', '初中'],
+                  ['3', '小学'],
                 ] as const).map(([code, label]) => (
                   <button
                     key={code}
@@ -632,16 +813,19 @@ export const LibraryPage: React.FC<Props> = ({
                   calendarDays.map((day: any, idx: number) => (
                     <div key={idx} className="bg-white rounded-2xl p-3.5 border border-[#EBE8E0] space-y-2">
                       <p className="text-xs font-bold text-[#C3241E]">{toChinaDateString(day.date)}</p>
-                      {(day.articleList || []).map((a: any) => (
-                        <div
-                          key={a.id}
-                          onClick={() => onOpenTarget({ kind: 'article', id: String(a.id), title: a.title, subtitle: a.subtitle })}
-                          className="p-2.5 rounded-xl bg-[#F8F7F4] hover:bg-[#FCEAEA]/40 cursor-pointer transition"
-                        >
-                          <p className="text-xs font-semibold text-[#1F1E1B]">{a.title}</p>
-                          {a.subtitle && <p className="text-[11px] text-[#76736B] mt-0.5 line-clamp-1">{a.subtitle}</p>}
-                        </div>
-                      ))}
+                      {(day.articleList || []).map((a: any) => {
+                        const cleanTitle = formatZhitiaoInlineTitle(asText(a.title), { coverPic: a.coverPic });
+                        return (
+                          <div
+                            key={a.id}
+                            onClick={() => onOpenTarget({ kind: 'article', id: String(a.id), title: cleanTitle, subtitle: a.subtitle })}
+                            className="p-2.5 rounded-xl bg-[#F8F7F4] hover:bg-[#FCEAEA]/40 cursor-pointer transition"
+                          >
+                            <p className="text-xs font-semibold text-[#1F1E1B]">{cleanTitle}</p>
+                            {a.subtitle && <p className="text-[11px] text-[#76736B] mt-0.5 line-clamp-1">{a.subtitle}</p>}
+                          </div>
+                        );
+                      })}
                     </div>
                   ))
                 )}

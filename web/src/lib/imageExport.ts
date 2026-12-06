@@ -1,6 +1,7 @@
 import { stripEssayAnnotations, entryTitle, type ExportEntry } from './clientExport';
-import { getCloudFontSpec, type CloudFontId } from './cloudFonts';
+import { ensureCloudFontGlyphs, getCloudFontSpec, type CloudFontId } from './cloudFonts';
 import { isZhitiaoMediaUrl, toMediaProxyUrl, upgradeZhitiaoHttps } from './mediaUrl';
+import { ensureStructuredArticleHtml, parseZhitiaoTitle } from './quoteFormat';
 
 export type ImageExportTheme = 'paper' | 'parchment' | 'crimson' | 'ink';
 export type ImageExportPadding = 'compact' | 'normal' | 'wide';
@@ -281,7 +282,8 @@ const PALETTES: Record<ImageExportTheme, ThemePalette> = {
 // CJK Kinsoku: characters that should not start a wrapped line
 const NO_LINE_START = new Set('，。！？；：、）】》」』”’.,!?;:)]}%~·…—');
 
-const imgCache = new Map<string, HTMLImageElement | null>();
+const IMG_CACHE_MAX = 120;
+const imgCache = new Map<string, HTMLImageElement>();
 
 function loadBlobAsImage(blob: Blob): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
@@ -336,7 +338,7 @@ export async function loadSafeCanvasImage(rawUrl: string): Promise<HTMLImageElem
   let loaded: HTMLImageElement | null = null;
   if (clean.startsWith('data:image/')) {
     loaded = await loadDataUrlAsImage(clean);
-  } else if (clean.startsWith('/api/v1/media/')) {
+  } else if (clean.startsWith('/api/v1/media/') || clean.startsWith('/api/v1/media?')) {
     const sameOriginBlob = await fetchImageBlob(clean, 'same-origin', 7000);
     if (sameOriginBlob) loaded = await loadBlobAsImage(sameOriginBlob);
   } else {
@@ -351,7 +353,13 @@ export async function loadSafeCanvasImage(rawUrl: string): Promise<HTMLImageElem
     }
   }
 
-  imgCache.set(clean, loaded);
+  if (loaded) {
+    if (imgCache.size >= IMG_CACHE_MAX) {
+      const oldest = imgCache.keys().next().value;
+      if (oldest !== undefined) imgCache.delete(oldest);
+    }
+    imgCache.set(clean, loaded);
+  }
   return loaded;
 }
 
@@ -438,20 +446,61 @@ function parseHtmlToBlocks(rawHtml: string, imageUrls: string[]): RenderBlock[] 
   doc.querySelectorAll('script, style, iframe, object, embed').forEach((n) => n.remove());
   doc.querySelectorAll('[style*="display:none"], [style*="display: none"]').forEach((n) => n.remove());
 
+  const BLOCK_TAGS = new Set([
+    'P', 'DIV', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'MAIN', 'ASIDE', 'NAV',
+    'BLOCKQUOTE', 'FIGURE', 'FIGCAPTION', 'HR', 'UL', 'OL', 'LI', 'TABLE', 'THEAD', 'TBODY', 'TR',
+    'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'PRE',
+  ]);
+
+  const visitContainerNodes = (container: HTMLElement) => {
+    let inlineBuf: TextRun[] = [];
+    const flushInline = () => {
+      if (runsPlainText(inlineBuf)) {
+        rawBlocks.push({ type: 'paragraph', runs: inlineBuf });
+      }
+      inlineBuf = [];
+    };
+    for (const node of Array.from(container.childNodes)) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        const t = (node.textContent || '').replace(/\r/g, '');
+        if (t) inlineBuf.push({ text: t });
+        continue;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) continue;
+      const childEl = node as HTMLElement;
+      const cTag = childEl.tagName;
+      if (cTag === 'BR') {
+        flushInline();
+        continue;
+      }
+      if (cTag === 'IMG' || BLOCK_TAGS.has(cTag) || childEl.classList.contains('quote_block')) {
+        flushInline();
+        visitElement(childEl);
+        continue;
+      }
+      const subRuns = extractRuns(childEl);
+      if (subRuns.length) inlineBuf.push(...subRuns);
+    }
+    flushInline();
+  };
+
   const visitElement = (el: HTMLElement) => {
     const tag = el.tagName;
 
     if (el.classList.contains('quote_block') || tag === 'FIGURE') {
       const qTitle = el.querySelector('.quote_title')?.textContent?.trim() || '';
       const qBody = el.querySelector('.quote_contents, .quote_content')?.textContent?.trim() || '';
-      if (qTitle || qBody) {
-        rawBlocks.push({
-          type: 'quote',
-          title: qTitle || undefined,
-          runs: [{ text: qBody || qTitle }],
-        });
+      if (el.classList.contains('quote_block') || qTitle || qBody) {
+        if (qTitle || qBody) {
+          rawBlocks.push({
+            type: 'quote',
+            title: qTitle || undefined,
+            runs: [{ text: qBody || qTitle }],
+          });
+        }
+        return;
       }
-      return;
+      // Regular <figure> without quote metadata: fall through to visit child <img> / <figcaption>
     }
 
     if (tag === 'BLOCKQUOTE') {
@@ -516,16 +565,19 @@ function parseHtmlToBlocks(rawHtml: string, imageUrls: string[]): RenderBlock[] 
       return;
     }
 
-    const children = Array.from(el.children) as HTMLElement[];
-    if (!children.length) {
+    const hasChildBlock = Array.from(el.children).some((c) => {
+      const ct = c.tagName;
+      return ct === 'IMG' || BLOCK_TAGS.has(ct) || c.classList.contains('quote_block');
+    });
+    if (!el.children.length && !hasChildBlock) {
       const runs = extractRuns(el);
       if (runsPlainText(runs)) rawBlocks.push({ type: 'paragraph', runs });
       return;
     }
-    children.forEach(visitElement);
+    visitContainerNodes(el);
   };
 
-  Array.from(doc.body.children).forEach((c) => visitElement(c as HTMLElement));
+  visitContainerNodes(doc.body);
 
   if (!rawBlocks.length) {
     const fallbackText = (doc.body.textContent || '').trim();
@@ -612,16 +664,18 @@ export function parseEntryToImageDoc(entry: ExportEntry): ParsedImageDoc {
   }
 
   const a = entry.data;
+  const parsedTitle = parseZhitiaoTitle(a.title, { coverPic: a.coverPic, wordCount: a.wordCount });
   const badges = [...(a.categories?.primary || []), ...(a.categories?.secondary || []).slice(0, 2)].slice(0, 4);
   const metaParts: string[] = [a.author || '纸条君'];
   if (a.wordCount) metaParts.push(`约 ${a.wordCount} 字`);
-  const blocks = parseHtmlToBlocks(a.contentHtml || `<p>${(a.text || '').replace(/\n+/g, '</p><p>')}</p>`, imageUrls);
+  const structuredHtml = ensureStructuredArticleHtml(a.contentHtml || a.text || '');
+  const blocks = parseHtmlToBlocks(structuredHtml, imageUrls);
   const coverUrl = a.coverPic && !imageUrls.includes(a.coverPic) ? a.coverPic : '';
   if (coverUrl) imageUrls.unshift(coverUrl);
 
   return {
-    title,
-    subtitle: (a.subtitle || '').trim(),
+    title: parsedTitle.isQuote ? parsedTitle.multilineText : title,
+    subtitle: a.subtitle ? parseZhitiaoTitle(a.subtitle, { forceQuote: parsedTitle.isQuote }).multilineText : '',
     badges,
     metaLine: metaParts.join(' · '),
     coverUrl,
@@ -1189,11 +1243,12 @@ function computeLayout(
     const isSlides = wrapOverflow === 'slides';
     const runningHdrH = 38;
     const screenGap = isSlides ? 0 : 28;
+    const effWrapHeight = Math.max(wrapHeight, bodyStartY + Math.round(lineH * 4) + footerH + innerPadY + outerPad + 16);
 
     const getBandMetrics = (bIdx: number) => {
-      const topY = bIdx * (wrapHeight + screenGap);
+      const topY = bIdx * (effWrapHeight + screenGap);
       if (isSlides) {
-        const bFooterTop = topY + wrapHeight - outerPad - innerPadY - footerH;
+        const bFooterTop = topY + effWrapHeight - outerPad - innerPadY - footerH;
         const bRunningHdrY = bIdx === 0 ? null : topY + outerPad + innerPadY;
         const bBodyTop = bIdx === 0 ? bodyStartY : topY + outerPad + innerPadY + runningHdrH;
         const bMaxY = bFooterTop - 10;
@@ -1203,7 +1258,7 @@ function computeLayout(
         const bFoldY = bIdx === 0 ? null : topY - Math.round(screenGap / 2);
         const bRunningHdrY = bIdx === 0 ? null : topY + outerPad + innerPadY;
         const bBodyTop = bIdx === 0 ? bodyStartY : topY + outerPad + innerPadY + runningHdrH;
-        const bMaxY = topY + wrapHeight - outerPad - innerPadY - 10;
+        const bMaxY = topY + effWrapHeight - outerPad - innerPadY - 10;
         return { topY, bBodyTop, bMaxY, bRunningHdrY, bFoldY, bFooterTop: null as number | null };
       }
     };
@@ -1218,7 +1273,7 @@ function computeLayout(
       bands.push({
         index: idx,
         topY: m.topY,
-        height: wrapHeight,
+        height: effWrapHeight,
         bodyTop: m.bBodyTop,
         bodyEndY: maxY,
         colCount: columns,
@@ -1260,7 +1315,7 @@ function computeLayout(
     commitBand(bandIdx, bm, curBandMaxY, true);
 
     if (isSlides) {
-      finalH = bands.length * wrapHeight;
+      finalH = bands.length * effWrapHeight;
       bodyEndY = curBandMaxY;
       footerTopY = null; // Painted per-slide via band.footerTopY
     } else {
@@ -1734,7 +1789,7 @@ export function renderEntryToCanvas(
   const ctx = canvas.getContext('2d')!;
   paintLayoutSlice(ctx, L, doc, opts, 0, L.H, previewScale);
 
-  const perPageH = isSlides ? L.wrapHeight : pageCount > 1 ? 12000 : L.H;
+  const perPageH = isSlides ? L.wrapHeight : pageCount > 1 ? Math.ceil(L.H / pageCount) : L.H;
   const exportScale = chooseExportScale(L.W, perPageH, isSlides || isHoriz);
 
   return {
@@ -1758,9 +1813,19 @@ export async function generateImagePages(
   opts: ImageExportOptions,
   images: Map<string, HTMLImageElement>
 ): Promise<{ pages: GeneratedImagePage[]; metrics: CanvasRenderMetrics }> {
+  if (opts.fontId && opts.fontId !== 'system') {
+    const sampleParts = [doc.title, doc.subtitle, doc.metaLine, ...doc.blocks.map((b) => ('text' in b ? b.text || '' : 'runs' in b && b.runs ? runsPlainText(b.runs) : ''))];
+    await ensureCloudFontGlyphs(opts.fontId, sampleParts.join(''));
+  }
   const scratch = document.createElement('canvas');
-  const measureCtx = scratch.getContext('2d')!;
-  const L = computeLayout(measureCtx, doc, opts, images);
+  let L: ComputedLayout;
+  try {
+    const measureCtx = scratch.getContext('2d')!;
+    L = computeLayout(measureCtx, doc, opts, images);
+  } finally {
+    scratch.width = 0;
+    scratch.height = 0;
+  }
 
   const isSlides = L.wrapHeight > 0 && L.wrapOverflow === 'slides';
   const isHoriz = L.wrapHeight > 0 && L.wrapOverflow === 'horizontal';
@@ -1785,19 +1850,42 @@ export async function generateImagePages(
   const mime = opts.format === 'jpg' ? 'image/jpeg' : 'image/png';
   const quality = opts.format === 'jpg' ? 0.94 : undefined;
 
+  const blobToDataUrl = (b: Blob) =>
+    new Promise<string>((resolve) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(typeof fr.result === 'string' ? fr.result : '');
+      fr.onerror = () => resolve('');
+      fr.readAsDataURL(b);
+    });
+
   const pages: GeneratedImagePage[] = [];
   for (let i = 0; i < slices.length; i++) {
     const { top, bottom } = slices[i];
     const curLogicalH = Math.max(1, bottom - top);
 
     const c = document.createElement('canvas');
-    c.width = Math.max(1, Math.round(L.W * scale));
-    c.height = Math.max(1, Math.round(curLogicalH * scale));
-    const ctx = c.getContext('2d')!;
-    paintLayoutSlice(ctx, L, doc, opts, top, bottom, scale);
+    let pixelWidth = 0;
+    let pixelHeight = 0;
+    let blob: Blob | null = null;
+    let dataUrl = '';
+    try {
+      c.width = Math.max(1, Math.round(L.W * scale));
+      c.height = Math.max(1, Math.round(curLogicalH * scale));
+      pixelWidth = c.width;
+      pixelHeight = c.height;
+      const ctx = c.getContext('2d')!;
+      paintLayoutSlice(ctx, L, doc, opts, top, bottom, scale);
+      blob = await new Promise<Blob | null>((resolve) => c.toBlob((b) => resolve(b), mime, quality));
+      if (!blob) {
+        dataUrl = c.toDataURL(mime, quality);
+      } else if (blob.size <= 1_350_000) {
+        dataUrl = await blobToDataUrl(blob);
+      }
+    } finally {
+      c.width = 0;
+      c.height = 0;
+    }
 
-    const dataUrl = c.toDataURL(mime, quality);
-    const blob = await new Promise<Blob | null>((resolve) => c.toBlob((b) => resolve(b), mime, quality));
     const blobUrl = blob ? URL.createObjectURL(blob) : '';
     const safeImgSrc = dataUrl && dataUrl.length <= SAFE_DATA_URL_MAX_CHARS ? dataUrl : blobUrl || dataUrl;
 
@@ -1807,8 +1895,8 @@ export async function generateImagePages(
       blob,
       blobUrl,
       safeImgSrc,
-      pixelWidth: c.width,
-      pixelHeight: c.height,
+      pixelWidth,
+      pixelHeight,
     });
   }
 

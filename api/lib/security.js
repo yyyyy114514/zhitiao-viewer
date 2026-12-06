@@ -3,6 +3,22 @@
 // (immune to cloudflared loopback spoofing), sliding-window per-IP rate limiting,
 // admin brute-force lockout, and visitor gate / admin session verification.
 
+const net = require('net');
+
+function normalizeIp(raw) {
+  const s = String(raw || '').trim().replace(/^::ffff:/i, '');
+  if (!s) return 'unknown';
+  if (s.includes(':')) {
+    try {
+      const u = new URL(`http://[${s}]`);
+      return u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    } catch {
+      return s.toLowerCase();
+    }
+  }
+  return s;
+}
+
 function isLoopbackIp(ip) {
   if (!ip) return false;
   const s = String(ip).trim();
@@ -10,16 +26,18 @@ function isLoopbackIp(ip) {
 }
 
 // Extract real visitor IP safely:
-// Only trust CF-Connecting-IP when peer socket is local loopback (i.e. cloudflared daemon).
+// Only trust CF-Connecting-IP when peer socket is local loopback, CF proxy trust is enabled,
+// a valid CF-Ray header is present, and CF-Connecting-IP is a valid IPv4/IPv6 literal.
 function getClientIp(req) {
   const remote = (req.socket && req.socket.remoteAddress) || '';
-  if (isLoopbackIp(remote)) {
-    const cfIp = req.headers['cf-connecting-ip'];
-    if (cfIp && typeof cfIp === 'string' && cfIp.trim()) {
-      return cfIp.trim().slice(0, 64);
+  if (isLoopbackIp(remote) && process.env.ZT_TRUST_CF_HEADERS !== '0') {
+    const cfRay = req.headers && typeof req.headers['cf-ray'] === 'string' ? req.headers['cf-ray'].trim() : '';
+    const cfIp = req.headers && typeof req.headers['cf-connecting-ip'] === 'string' ? req.headers['cf-connecting-ip'].trim() : '';
+    if (cfRay && /^[0-9a-f]{8,}-[a-z]{3}$/i.test(cfRay) && cfIp && cfIp.length <= 64 && net.isIP(cfIp) !== 0) {
+      return normalizeIp(cfIp);
     }
   }
-  return String(remote).replace(/^::ffff:/, '') || 'unknown';
+  return normalizeIp(remote);
 }
 
 // Strictly detect genuine local machine browser access vs Cloudflare Tunnel traffic.
@@ -28,10 +46,30 @@ function getClientIp(req) {
 function isGenuineLocalhost(req) {
   const remote = (req.socket && req.socket.remoteAddress) || '';
   if (!isLoopbackIp(remote)) return false;
-  if (req.headers['cf-connecting-ip'] || req.headers['cf-ray'] || req.headers['cf-visitor']) return false;
-  if (req.headers['x-forwarded-for'] || req.headers['x-forwarded-host']) return false;
+  if (
+    req.headers['cf-connecting-ip'] ||
+    req.headers['cf-ray'] ||
+    req.headers['cf-visitor'] ||
+    req.headers['cf-ipcountry'] ||
+    req.headers['cdn-loop']
+  ) {
+    return false;
+  }
+  if (
+    req.headers['x-forwarded-for'] ||
+    req.headers['x-forwarded-host'] ||
+    req.headers['x-forwarded-proto'] ||
+    req.headers['x-real-ip'] ||
+    req.headers['forwarded'] ||
+    req.headers['via']
+  ) {
+    return false;
+  }
   const host = String(req.headers.host || '').trim();
-  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host);
+  if (!/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host)) return false;
+  const origin = String(req.headers.origin || '').trim();
+  if (origin && !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin)) return false;
+  return true;
 }
 
 function parseCookies(req) {
@@ -117,6 +155,13 @@ class SecurityGuard {
       this.store.logAudit({ ip, actor: 'admin', event: 'admin_bruteforce_lock', status: 429, detail: `Locked 15m after ${rec.count} failed logins` });
     }
     this.adminFails.set(ip, rec);
+    if (this.adminFails.size > 1000) {
+      for (const [k, v] of this.adminFails) {
+        if ((!v.lockedUntil || v.lockedUntil <= now) && now - v.firstAt > 10 * 60 * 1000) {
+          this.adminFails.delete(k);
+        }
+      }
+    }
     return rec;
   }
 
@@ -151,6 +196,9 @@ class SecurityGuard {
     if (!payload) return { ok: false, mode };
     if (mode === 'passcode' && payload.gm !== 'passcode' && payload.gm !== 'invite') return { ok: false, mode };
     if (mode === 'invite' && payload.gm !== 'invite') return { ok: false, mode };
+    if (payload.gm === 'invite' && payload.ic && this.store && typeof this.store.isInviteActive === 'function') {
+      if (!this.store.isInviteActive(payload.ic)) return { ok: false, mode };
+    }
     return { ok: true, mode, payload };
   }
 }

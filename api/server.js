@@ -8,19 +8,28 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const { URL } = require('url');
 
-const { Vault, DATA_DIR, BOOTSTRAP_FILE, normalizeAdminPath } = require('./lib/vault');
+const { Vault, DATA_DIR, BOOTSTRAP_FILE, normalizeAdminPath, isSeaRuntime } = require('./lib/vault');
 const { ZhitiaoClient, buildAndroidWebViewUA, encodeUserId, decodeUserId, setThrottle, throttleInfo, coalesce, KEEP_ALIVE_AGENT } = require('./lib/zt');
 const { NativeClient } = require('./lib/zt-native');
 const { createAuth } = require('./lib/auth');
-const { Store, EXPOSURE_PRESETS } = require('./lib/store');
-const { sanitizePublicData, sanitizeError, isAllowedMediaUrl, normalizeZhitiaoHttps } = require('./lib/sanitizer');
-const { SecurityGuard, getClientIp } = require('./lib/security');
+const {
+  Store,
+  EXPOSURE_PRESETS,
+  extractTagsList,
+  normalizeAdvancedSpec,
+  evaluateAdvancedFilter,
+  sortSearchHits,
+} = require('./lib/store');
+const { sanitizePublicData, sanitizeError, isAllowedMediaUrl, isAllowedAudioUrl, normalizeZhitiaoHttps } = require('./lib/sanitizer');
+const { SecurityGuard, getClientIp, isGenuineLocalhost } = require('./lib/security');
 const {
   htmlToText,
   stripEssayAnnotations,
+  parseQuoteTitle,
+  ensureArticleHtml,
   extractImageUrls,
   buildMarkdown,
   buildTxt,
@@ -33,12 +42,20 @@ const {
 const { buildZip } = require('./lib/zip');
 const { CrawlWorker } = require('./lib/crawler');
 
+const IS_SEA = isSeaRuntime();
+const SEA_MOD = IS_SEA ? require('node:sea') : null;
+const SEA_ASSET_KEYS = IS_SEA && SEA_MOD ? new Set(SEA_MOD.getAssetKeys()) : null;
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const MEDIA_CACHE_DIR = path.join(DATA_DIR, 'media-cache');
 const INLINE_MEDIA_DIR = path.join(DATA_DIR, 'inline-media');
-const TMP_ZIP_DIR = path.join(DATA_DIR, 'tmp-zips');
-for (const d of [DATA_DIR, MEDIA_CACHE_DIR, INLINE_MEDIA_DIR, TMP_ZIP_DIR]) {
+for (const d of [DATA_DIR, MEDIA_CACHE_DIR, INLINE_MEDIA_DIR]) {
   if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
+}
+// Ensure server never retains legacy temporary download bundles or headless PDF profiles on disk
+for (const legacyDir of [path.join(DATA_DIR, 'tmp-zips'), path.join(DATA_DIR, 'pdf-browser-profile')]) {
+  try {
+    if (fs.existsSync(legacyDir)) fs.rmSync(legacyDir, { recursive: true, force: true });
+  } catch {}
 }
 
 // ---------- Core Instances ----------
@@ -98,7 +115,13 @@ function optimizeUpstreamMediaUrl(rawUrl) {
   return rawUrl;
 }
 
-function fetchUrlBuffer(urlStr, maxBytes = 8 * 1024 * 1024) {
+function clampInt(val, def, min, max) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return def;
+  return Math.min(Math.max(Math.trunc(n), min), max);
+}
+
+function fetchUrlBuffer(urlStr, maxBytes = 8 * 1024 * 1024, timeoutMs = 15000, redirectsLeft = 3) {
   const fetchTarget = optimizeUpstreamMediaUrl(urlStr);
   return new Promise((resolve, reject) => {
     const u = new URL(fetchTarget);
@@ -118,12 +141,16 @@ function fetchUrlBuffer(urlStr, maxBytes = 8 * 1024 * 1024) {
           'accept-encoding': 'gzip, deflate',
           'accept-language': 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7',
         },
-        timeout: 15000,
+        timeout: timeoutMs,
       },
       (resp) => {
-        if (resp.statusCode >= 300 && resp.statusCode < 400 && resp.headers.location && isAllowedMediaUrl(resp.headers.location)) {
+        if (resp.statusCode >= 300 && resp.statusCode < 400 && resp.headers.location) {
           resp.resume();
-          return fetchUrlBuffer(resp.headers.location, maxBytes).then(resolve, reject);
+          if (redirectsLeft <= 0) return reject(new Error('media_too_many_redirects'));
+          let resolvedLoc = '';
+          try { resolvedLoc = new URL(resp.headers.location, u).toString(); } catch { return reject(new Error('media_bad_redirect')); }
+          if (!isAllowedMediaUrl(resolvedLoc)) return reject(new Error('media_redirect_blocked'));
+          return fetchUrlBuffer(resolvedLoc, maxBytes, timeoutMs, redirectsLeft - 1).then(resolve, reject);
         }
         if (resp.statusCode !== 200) {
           resp.resume();
@@ -160,8 +187,198 @@ function fetchUrlBuffer(urlStr, maxBytes = 8 * 1024 * 1024) {
   });
 }
 
+// Stateless zero-disk, zero-buffer streaming pass-through for official Zhitiao MP3 audio
+function streamAudioPipe(req, res, targetUrl, { redirectsLeft = 2, maxBytes = 90 * 1024 * 1024 } = {}) {
+  return new Promise((resolve) => {
+    let u;
+    try {
+      u = new URL(targetUrl);
+    } catch {
+      if (!res.headersSent) sendJson(req, res, 400, { error: 'bad_audio_url' });
+      return resolve();
+    }
+    const mod = u.protocol === 'https:' ? https : http;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
+    const upHeaders = {
+      'user-agent': 'okhttp/4.12.0',
+      accept: '*/*',
+    };
+    if (req.headers.range) {
+      upHeaders.range = String(req.headers.range);
+    }
+    const upReq = mod.request(
+      {
+        hostname: u.hostname,
+        port: u.port || (u.protocol === 'https:' ? 443 : 80),
+        path: u.pathname + u.search,
+        method,
+        agent: u.protocol === 'https:' ? KEEP_ALIVE_AGENT : undefined,
+        headers: upHeaders,
+        timeout: 30000,
+      },
+      (upResp) => {
+        if (upResp.statusCode >= 300 && upResp.statusCode < 400 && upResp.headers.location) {
+          upResp.resume();
+          req.off('close', onClientClose);
+          if (redirectsLeft <= 0) {
+            if (!res.headersSent) sendJson(req, res, 502, { error: 'audio_too_many_redirects' });
+            return finish();
+          }
+          let nextUrl = '';
+          try { nextUrl = new URL(upResp.headers.location, u).toString(); } catch {}
+          if (!nextUrl || !isAllowedAudioUrl(nextUrl)) {
+            if (!res.headersSent) sendJson(req, res, 403, { error: 'audio_redirect_blocked' });
+            return finish();
+          }
+          return streamAudioPipe(req, res, nextUrl, { redirectsLeft: redirectsLeft - 1, maxBytes }).then(finish);
+        }
+        if (upResp.statusCode !== 200 && upResp.statusCode !== 206) {
+          upResp.resume();
+          req.off('close', onClientClose);
+          const code = upResp.statusCode === 404 ? 404 : 502;
+          if (!res.headersSent) sendJson(req, res, code, { error: 'audio_upstream_' + upResp.statusCode });
+          return finish();
+        }
+        const lenHdr = String(upResp.headers['content-length'] || '').trim();
+        const rawLen = /^\d+$/.test(lenHdr) ? Number(lenHdr) : NaN;
+        if (Number.isFinite(rawLen) && rawLen > maxBytes) {
+          upResp.resume();
+          req.off('close', onClientClose);
+          if (!res.headersSent) sendJson(req, res, 413, { error: 'audio_too_large' });
+          return finish();
+        }
+        const outHeaders = {
+          'content-type': String(upResp.headers['content-type'] || 'audio/mpeg'),
+          'cache-control': 'no-store',
+          'accept-ranges': String(upResp.headers['accept-ranges'] || 'bytes'),
+          'referrer-policy': 'no-referrer',
+          'x-content-type-options': 'nosniff',
+        };
+        if (Number.isFinite(rawLen) && rawLen >= 0) {
+          outHeaders['content-length'] = String(rawLen);
+        }
+        if (upResp.headers['content-range']) {
+          outHeaders['content-range'] = String(upResp.headers['content-range']);
+        }
+        res.writeHead(upResp.statusCode, outHeaders);
+        if (method === 'HEAD') {
+          upResp.resume();
+          req.off('close', onClientClose);
+          res.end();
+          return finish();
+        }
+        let transferred = 0;
+        upResp.on('data', (chunk) => {
+          transferred += chunk.length;
+          if (transferred > maxBytes) {
+            upReq.destroy(new Error('audio_too_large'));
+            try { res.destroy(); } catch {}
+          }
+        });
+        upResp.on('end', () => {
+          req.off('close', onClientClose);
+          finish();
+        });
+        upResp.on('error', () => {
+          req.off('close', onClientClose);
+          try { res.destroy(); } catch {}
+          finish();
+        });
+        upResp.pipe(res);
+      }
+    );
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        try { upReq.destroy(); } catch {}
+      }
+      finish();
+    };
+    req.on('close', onClientClose);
+    upReq.on('timeout', () => {
+      try { upReq.destroy(new Error('audio_timeout')); } catch {}
+    });
+    upReq.on('error', () => {
+      req.off('close', onClientClose);
+      if (!res.headersSent) {
+        try { sendJson(req, res, 502, { error: 'audio_stream_failed' }); } catch {}
+      } else {
+        try { res.destroy(); } catch {}
+      }
+      finish();
+    });
+    upReq.end();
+  });
+}
+
+const SAFE_RASTER_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif']);
+
+function detectRasterMimeFromBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return '';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) return 'image/png';
+  if (buf.length >= 6 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38 && (buf[4] === 0x37 || buf[4] === 0x39) && buf[5] === 0x61) return 'image/gif';
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  if (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = buf.subarray(8, 12).toString('ascii').toLowerCase();
+    if (brand === 'avif' || brand === 'avis') return 'image/avif';
+  }
+  return '';
+}
+
+function resolveSafeRasterMime(rawContentType, buf) {
+  const sniffed = detectRasterMimeFromBuffer(buf);
+  if (sniffed && SAFE_RASTER_IMAGE_MIMES.has(sniffed)) return sniffed;
+  let base = String(rawContentType || '').split(';')[0].trim().toLowerCase();
+  if (base === 'image/jpg') base = 'image/jpeg';
+  if (SAFE_RASTER_IMAGE_MIMES.has(base)) {
+    // Reject HTML/SVG payloads masquerading with an image Content-Type
+    const head = Buffer.isBuffer(buf) ? buf.subarray(0, 128).toString('utf8').trimStart().toLowerCase() : '';
+    if (head.startsWith('<svg') || head.startsWith('<!doctype') || head.startsWith('<html') || head.startsWith('<?xml') || head.startsWith('<script')) {
+      return '';
+    }
+    return base;
+  }
+  return '';
+}
+
+async function writeFileAtomicAsync(targetPath, data) {
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    await fs.promises.writeFile(tmpPath, data);
+    await fs.promises.rename(tmpPath, targetPath);
+  } catch (err) {
+    try { await fs.promises.unlink(tmpPath); } catch {}
+    throw err;
+  }
+}
+
+const pendingInlineWrites = new Map();
+
 function getLocalCachedMediaSync(rawUrl) {
-  const urlStr = normalizeZhitiaoHttps(String(rawUrl || '').trim());
+  const trimmed = String(rawUrl || '').trim();
+  const mInl = trimmed.match(/^\/api\/v1\/media\/inline\/([a-f0-9]{40})\.(jpg|png|webp|gif)$/i);
+  if (mInl) {
+    const fname = `${mInl[1]}.${mInl[2].toLowerCase()}`;
+    const hot = mediaHotGet(`inl:${fname}`);
+    if (hot) return hot;
+    const pending = pendingInlineWrites.get(fname);
+    if (pending) return { buffer: pending.buffer, contentType: pending.contentType, etag: pending.etag };
+    const fpath = path.join(INLINE_MEDIA_DIR, fname);
+    if (fs.existsSync(fpath)) {
+      try {
+        const mime = (INLINE_MIME_MAP[mInl[2].toLowerCase()] && INLINE_MIME_MAP[mInl[2].toLowerCase()].mime) || 'image/jpeg';
+        return { buffer: fs.readFileSync(fpath), contentType: mime, etag: `"inl-${mInl[1]}"` };
+      } catch {}
+    }
+    return null;
+  }
+  const urlStr = normalizeZhitiaoHttps(trimmed);
   if (!isAllowedMediaUrl(urlStr)) return null;
   const hash = crypto.createHash('sha1').update(urlStr).digest('hex');
   const binFile = path.join(MEDIA_CACHE_DIR, hash + '.bin');
@@ -169,7 +386,10 @@ function getLocalCachedMediaSync(rawUrl) {
   if (fs.existsSync(binFile) && fs.existsSync(metaFile)) {
     try {
       const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
-      return { buffer: fs.readFileSync(binFile), contentType: meta.contentType || 'image/jpeg', etag: `"${hash}"` };
+      const buf = fs.readFileSync(binFile);
+      const safeMime = resolveSafeRasterMime(meta.contentType, buf);
+      if (!safeMime) return null;
+      return { buffer: buf, contentType: safeMime, etag: `"${hash}"` };
     } catch {}
   }
   return null;
@@ -234,11 +454,18 @@ function extractInlineImagesFromHtml(rawHtml) {
         const filename = `${sha1}.${info.ext}`;
         const filePath = path.join(INLINE_MEDIA_DIR, filename);
         const lruKey = `inl:${filename}`;
+        const etag = `"inl-${sha1}"`;
         if (!mediaHotLru.has(lruKey)) {
-          mediaHotSet(lruKey, { buffer: buf, contentType: info.mime, etag: `"inl-${sha1}"` });
+          mediaHotSet(lruKey, { buffer: buf, contentType: info.mime, etag });
         }
-        if (!fs.existsSync(filePath)) {
-          fs.promises.writeFile(filePath, buf).catch(() => {});
+        if (!fs.existsSync(filePath) && !pendingInlineWrites.has(filename)) {
+          const writePromise = writeFileAtomicAsync(filePath, buf)
+            .catch(() => {})
+            .finally(() => {
+              const cur = pendingInlineWrites.get(filename);
+              if (cur && cur.promise === writePromise) pendingInlineWrites.delete(filename);
+            });
+          pendingInlineWrites.set(filename, { promise: writePromise, buffer: buf, contentType: info.mime, etag });
         }
         return `/api/v1/media/inline/${filename}`;
       } catch {
@@ -248,8 +475,25 @@ function extractInlineImagesFromHtml(rawHtml) {
   );
 }
 
-async function getCachedMedia(rawUrl) {
-  const urlStr = normalizeZhitiaoHttps(String(rawUrl || '').trim());
+async function getCachedMedia(rawUrl, { timeoutMs = 15000 } = {}) {
+  const trimmed = String(rawUrl || '').trim();
+  const mInl = trimmed.match(/^\/api\/v1\/media\/inline\/([a-f0-9]{40})\.(jpg|png|webp|gif)$/i);
+  if (mInl) {
+    const fname = `${mInl[1]}.${mInl[2].toLowerCase()}`;
+    const lruKey = `inl:${fname}`;
+    const hot = mediaHotGet(lruKey);
+    if (hot) return hot;
+    const pending = pendingInlineWrites.get(fname);
+    if (pending) return { buffer: pending.buffer, contentType: pending.contentType, etag: pending.etag };
+    const fpath = path.join(INLINE_MEDIA_DIR, fname);
+    const buf = await fs.promises.readFile(fpath);
+    const mime = (INLINE_MIME_MAP[mInl[2].toLowerCase()] && INLINE_MIME_MAP[mInl[2].toLowerCase()].mime) || 'image/jpeg';
+    const item = { buffer: buf, contentType: mime, etag: `"inl-${mInl[1]}"` };
+    mediaHotSet(lruKey, item);
+    return item;
+  }
+
+  const urlStr = normalizeZhitiaoHttps(trimmed);
   if (!isAllowedMediaUrl(urlStr)) {
     const err = new Error('media_host_not_allowed');
     err.code = 403;
@@ -267,24 +511,39 @@ async function getCachedMedia(rawUrl) {
       fs.promises.readFile(binFile),
     ]);
     const meta = JSON.parse(metaRaw);
+    const safeMime = resolveSafeRasterMime(meta.contentType, buf);
+    if (!safeMime) {
+      const err = new Error('unsupported_media_type');
+      err.code = 415;
+      throw err;
+    }
     const nowMs = Date.now();
     if (nowMs - (mediaUtimeMark.get(hash) || 0) > 3600000) {
+      if (mediaUtimeMark.size > 4096) mediaUtimeMark.clear();
       mediaUtimeMark.set(hash, nowMs);
       const now = new Date(nowMs);
       fs.promises.utimes(binFile, now, now).catch(() => {});
     }
-    const resObj = { buffer: buf, contentType: meta.contentType || 'image/jpeg', etag: `"${hash}"` };
+    const resObj = { buffer: buf, contentType: safeMime, etag: `"${hash}"` };
     mediaHotSet(hash, resObj);
     return resObj;
-  } catch {}
+  } catch (e) {
+    if (e && e.code === 415) throw e;
+  }
 
   return coalesce('media:' + hash, async () => {
-    const r = await fetchUrlBuffer(urlStr);
-    const resObj = { ...r, etag: `"${hash}"` };
+    const r = await fetchUrlBuffer(urlStr, 8 * 1024 * 1024, timeoutMs);
+    const safeMime = resolveSafeRasterMime(r.contentType, r.buffer);
+    if (!safeMime) {
+      const err = new Error('unsupported_media_type');
+      err.code = 415;
+      throw err;
+    }
+    const resObj = { buffer: r.buffer, contentType: safeMime, etag: `"${hash}"` };
     mediaHotSet(hash, resObj);
     Promise.all([
-      fs.promises.writeFile(binFile, r.buffer),
-      fs.promises.writeFile(metaFile, JSON.stringify({ contentType: r.contentType, ts: Date.now() })),
+      writeFileAtomicAsync(binFile, r.buffer),
+      writeFileAtomicAsync(metaFile, JSON.stringify({ contentType: safeMime, ts: Date.now() })),
     ]).catch(() => {});
     return resObj;
   });
@@ -301,6 +560,13 @@ function resolveNumericId(idOrEncoded) {
   return { numeric: s, encoded: s };
 }
 
+function isCacheableFeedPayload(val) {
+  if (val === null || val === undefined) return false;
+  if (Array.isArray(val)) return val.length > 0;
+  if (typeof val === 'object' && Array.isArray(val.list) && val.list.length === 0) return false;
+  return true;
+}
+
 async function getFeedWithCache(cacheKey, fetcher, { ttlSec, offlineOnly } = {}) {
   const settings = store.getSettings();
   const isOffline = offlineOnly !== undefined ? offlineOnly : Boolean(settings.offlineOnly);
@@ -308,10 +574,11 @@ async function getFeedWithCache(cacheKey, fetcher, { ttlSec, offlineOnly } = {})
 
   // True Stale-While-Revalidate (SWR): serve warm/stale SQLite cache in <2ms and refresh silently in background!
   const hit = store.getFeedCache(cacheKey, true);
-  if (hit.hit) {
+  if (hit.hit && isCacheableFeedPayload(hit.data)) {
     if (hit.stale && !isOffline) {
       coalesce('swr:' + cacheKey, async () => {
         const fresh = await fetcher();
+        if (!isCacheableFeedPayload(fresh)) return hit.data;
         const clean = sanitizePublicData(fresh, ownerUid(), ownerSalt());
         store.setFeedCache(cacheKey, clean, ttl);
         return clean;
@@ -328,19 +595,22 @@ async function getFeedWithCache(cacheKey, fetcher, { ttlSec, offlineOnly } = {})
 
   const fresh = await coalesce('feed:' + cacheKey, fetcher);
   const clean = sanitizePublicData(fresh, ownerUid(), ownerSalt());
-  store.setFeedCache(cacheKey, clean, ttl);
+  if (isCacheableFeedPayload(fresh)) {
+    store.setFeedCache(cacheKey, clean, ttl);
+  }
   return store.filterBlacklisted(clean);
 }
 
 function normalizeArticle(raw, encodedId) {
-  const contentHtml = extractInlineImagesFromHtml(raw.content || raw.contentHtml || '');
+  const structuredHtml = ensureArticleHtml(raw.content || raw.contentHtml || '');
+  const contentHtml = extractInlineImagesFromHtml(structuredHtml);
   const text = htmlToText(contentHtml, { markdown: false });
   return {
     id: String(raw.id),
     encodedId: encodedId || encodeUserId(String(raw.id)),
     title: raw.title || '',
     subtitle: raw.subtitle || '',
-    author: raw.author || '纸条君',
+    author: raw.author || raw.provenanceName || '纸条君',
     date: raw.date || raw.createTime || 0,
     coverPic: raw.coverPic || '',
     categories: {
@@ -383,6 +653,15 @@ function normalizePost(raw) {
   };
 }
 
+function assertTextNotBlacklisted(parts) {
+  const joined = (Array.isArray(parts) ? parts : [parts]).filter(Boolean).join(' ');
+  if (joined && store.isTextBlacklisted(joined)) {
+    const err = new Error('blacklisted');
+    err.code = 404;
+    throw err;
+  }
+}
+
 async function getArticle(idOrEncoded, { forceRefresh = false, offlineOnly } = {}) {
   const { numeric, encoded } = resolveNumericId(idOrEncoded);
   if (store.isIdBlacklisted('article', numeric)) {
@@ -393,16 +672,16 @@ async function getArticle(idOrEncoded, { forceRefresh = false, offlineOnly } = {
   if (!forceRefresh) {
     const cachedDoc = store.getArchiveDoc('article', numeric);
     if (cachedDoc) {
-      if (store.isTextBlacklisted(`${cachedDoc.title} ${cachedDoc.subtitle}`)) {
-        const err = new Error('blacklisted');
-        err.code = 404;
-        throw err;
-      }
-      if (cachedDoc.contentHtml && cachedDoc.contentHtml.includes('data:image/')) {
-        const slimHtml = extractInlineImagesFromHtml(cachedDoc.contentHtml);
-        if (slimHtml !== cachedDoc.contentHtml) {
-          cachedDoc.contentHtml = slimHtml;
-          cachedDoc.contentLength = slimHtml.length;
+      assertTextNotBlacklisted([cachedDoc.title, cachedDoc.subtitle, cachedDoc.text]);
+      if (cachedDoc.contentHtml) {
+        let nextHtml = cachedDoc.contentHtml;
+        if (nextHtml.includes('data:image/')) {
+          nextHtml = extractInlineImagesFromHtml(nextHtml);
+        }
+        nextHtml = ensureArticleHtml(nextHtml);
+        if (nextHtml !== cachedDoc.contentHtml) {
+          cachedDoc.contentHtml = nextHtml;
+          cachedDoc.contentLength = nextHtml.length;
           const toSave = { ...cachedDoc };
           setImmediate(() => {
             try {
@@ -455,14 +734,15 @@ async function getArticle(idOrEncoded, { forceRefresh = false, offlineOnly } = {
           retries: 1,
         });
         if (sRaw && (sRaw.id || sRaw.title || sRaw.content)) {
+          const parsedShortTitle = parseQuoteTitle(sRaw.title || '', { forceQuote: true });
           raw = {
             ...sRaw,
             id: sRaw.id || numeric,
-            title: String(sRaw.title || '').replace(/\|/g, ' '),
+            title: String(sRaw.title || ''),
             author: sRaw.author || sRaw.provenanceName || '纸条君',
             content:
               sRaw.content ||
-              `<p>${String(sRaw.title || '').replace(/\|/g, '<br>')}</p>${sRaw.subtitle ? `<p>${sRaw.subtitle}</p>` : ''}`,
+              `<p>${parsedShortTitle.lines.join('<br>')}</p>${sRaw.subtitle ? `<p>${sRaw.subtitle}</p>` : ''}`,
           };
         }
       } catch {}
@@ -494,6 +774,7 @@ async function getArticle(idOrEncoded, { forceRefresh = false, offlineOnly } = {
     });
     return { ...norm, archivedAt };
   });
+  assertTextNotBlacklisted([doc.title, doc.subtitle, doc.text]);
   return store.filterBlacklisted(doc);
 }
 
@@ -506,7 +787,14 @@ async function getPost(pid, { forceRefresh = false, offlineOnly } = {}) {
   }
   if (!forceRefresh) {
     const cachedDoc = store.getArchiveDoc('post', cleanId);
-    if (cachedDoc) return sanitizeOut(cachedDoc);
+    if (cachedDoc) {
+      if (store.isTextBlacklisted([cachedDoc.conception, cachedDoc.text, cachedDoc.circle && cachedDoc.circle.name].filter(Boolean).join(' '))) {
+        const err = new Error('blacklisted');
+        err.code = 404;
+        throw err;
+      }
+      return sanitizeOut(cachedDoc);
+    }
   }
   const settings = store.getSettings();
   if (offlineOnly !== undefined ? offlineOnly : settings.offlineOnly) {
@@ -548,14 +836,31 @@ async function getPost(pid, { forceRefresh = false, offlineOnly } = {}) {
     });
     return { ...norm, archivedAt };
   });
+  if (store.isTextBlacklisted([doc.conception, doc.text, doc.circle && doc.circle.name].filter(Boolean).join(' '))) {
+    const err = new Error('blacklisted');
+    err.code = 404;
+    throw err;
+  }
   return store.filterBlacklisted(doc);
 }
 
 async function getTopic(topicId, { forceRefresh = false, offlineOnly } = {}) {
   const cleanId = String(topicId || '').trim();
+  if (store.isIdBlacklisted('topic', cleanId)) {
+    const err = new Error('blacklisted');
+    err.code = 404;
+    throw err;
+  }
   if (!forceRefresh) {
     const cachedDoc = store.getArchiveDoc('topic', cleanId);
-    if (cachedDoc) return sanitizeOut(cachedDoc);
+    if (cachedDoc) {
+      if (store.isTextBlacklisted([cachedDoc.tags, cachedDoc.topic, cachedDoc.aiAnalysis, cachedDoc.aiExample && cachedDoc.aiExample.example].filter(Boolean).join(' '))) {
+        const err = new Error('blacklisted');
+        err.code = 404;
+        throw err;
+      }
+      return sanitizeOut(cachedDoc);
+    }
   }
   const settings = store.getSettings();
   if (offlineOnly !== undefined ? offlineOnly : settings.offlineOnly) {
@@ -608,6 +913,11 @@ async function getTopic(topicId, { forceRefresh = false, offlineOnly } = {}) {
     });
     return { ...norm, archivedAt };
   });
+  if (store.isTextBlacklisted([doc.tags, doc.topic, doc.aiAnalysis, doc.aiExample && doc.aiExample.example].filter(Boolean).join(' '))) {
+    const err = new Error('blacklisted');
+    err.code = 404;
+    throw err;
+  }
   return store.filterBlacklisted(doc);
 }
 
@@ -782,8 +1092,7 @@ const crawler = new CrawlWorker({
   },
 });
 
-// ---------- Async Batch Download Jobs (CF Tunnel 524-safe) ----------
-const downloadJobs = new Map();
+// ---------- Transient In-Memory Admin Archive Backup Jobs (Zero Disk Storage) ----------
 const adminExportJobs = new Map();
 
 function safeName(s) {
@@ -828,7 +1137,15 @@ function scanDirStats(dir) {
 
 function getStorageStats() {
   const media = scanDirStats(MEDIA_CACHE_DIR);
-  const tmpZips = scanDirStats(TMP_ZIP_DIR);
+  const inlineMedia = scanDirStats(INLINE_MEDIA_DIR);
+  let tmpZipBytes = 0;
+  let tmpZipFiles = 0;
+  for (const job of adminExportJobs.values()) {
+    if (job && job.zipBuffer) {
+      tmpZipBytes += job.zipBuffer.length;
+      tmpZipFiles++;
+    }
+  }
   let dbBytes = 0;
   for (const fname of ['archive.sqlite', 'archive.sqlite-wal', 'archive.sqlite-shm']) {
     const full = path.join(DATA_DIR, fname);
@@ -838,20 +1155,23 @@ function getStorageStats() {
   }
   const feed = store.feedCacheStats();
   const settings = store.getSettings();
+  const totalMediaBytes = media.bytes + inlineMedia.bytes;
   return {
-    mediaCacheBytes: media.bytes,
-    mediaCacheFiles: Math.ceil(media.files / 2), // .bin + .json pairs
-    tmpZipBytes: tmpZips.bytes,
-    tmpZipFiles: tmpZips.files,
+    mediaCacheBytes: totalMediaBytes,
+    mediaCacheFiles: Math.ceil(media.files / 2) + inlineMedia.files,
+    inlineMediaBytes: inlineMedia.bytes,
+    inlineMediaFiles: inlineMedia.files,
+    tmpZipBytes,
+    tmpZipFiles,
     dbBytes,
-    totalCacheBytes: media.bytes + tmpZips.bytes,
+    totalCacheBytes: totalMediaBytes,
     feedCacheTotal: feed.total,
     feedCacheExpired: feed.expired,
     autoCleanupEnabled: Boolean(settings.autoCleanupEnabled),
     cleanupIntervalHours: Number(settings.cleanupIntervalHours || 6),
     mediaCacheMaxMb: Number(settings.mediaCacheMaxMb || 300),
     mediaCacheMaxAgeDays: Number(settings.mediaCacheMaxAgeDays || 14),
-    tempZipMaxAgeMin: Number(settings.tempZipMaxAgeMin || 30),
+    tempZipMaxAgeMin: Math.max(1, Number(settings.tempZipMaxAgeMin || 30)),
     lastCleanupAt: cleanupState.lastCleanupAt,
     lastReason: cleanupState.lastReason,
     lastFreedBytes: cleanupState.lastFreedBytes,
@@ -859,38 +1179,21 @@ function getStorageStats() {
   };
 }
 
-function sweepTempZips(maxAgeMin = 30) {
-  const cutoff = Date.now() - Math.max(5, Number(maxAgeMin || 30)) * 60 * 1000;
+function sweepTempZips(maxAgeMin) {
+  const effectiveMin = maxAgeMin !== undefined ? Number(maxAgeMin) : Number((store.getSettings().tempZipMaxAgeMin) || 30);
+  const cutoff = Date.now() - Math.max(1, Number.isFinite(effectiveMin) ? effectiveMin : 30) * 60 * 1000;
   let freedBytes = 0;
   let deletedTempZips = 0;
-  for (const mapRef of [downloadJobs, adminExportJobs]) {
-    for (const [id, job] of mapRef) {
-      if (job.createdAt < cutoff) {
-        if (job.zipPath && fs.existsSync(job.zipPath)) {
-          try {
-            freedBytes += fs.statSync(job.zipPath).size;
-            fs.unlinkSync(job.zipPath);
-            deletedTempZips++;
-          } catch {}
-        }
-        mapRef.delete(id);
+  for (const [id, job] of adminExportJobs) {
+    if (job.createdAt < cutoff) {
+      if (job.zipBuffer) {
+        freedBytes += job.zipBuffer.length;
+        job.zipBuffer = null;
+        deletedTempZips++;
       }
+      adminExportJobs.delete(id);
     }
   }
-  // Also sweep any orphaned zip files on disk from previous process runs
-  try {
-    for (const name of fs.readdirSync(TMP_ZIP_DIR)) {
-      const full = path.join(TMP_ZIP_DIR, name);
-      try {
-        const st = fs.statSync(full);
-        if (st.isFile() && st.mtimeMs < cutoff) {
-          freedBytes += st.size;
-          fs.unlinkSync(full);
-          deletedTempZips++;
-        }
-      } catch {}
-    }
-  } catch {}
   return { freedBytes, deletedTempZips };
 }
 
@@ -900,17 +1203,27 @@ function runCacheCleanup({ purgeAllMedia = false, purgeAllFeed = false, reason =
   let freedBytes = 0;
   let deletedMediaFiles = 0;
 
-  // 1. Sweep expired temporary ZIP bundles
+  // 1. Sweep expired transient in-memory admin export buffers using configured tempZipMaxAgeMin
   const zipRes = sweepTempZips(settings.tempZipMaxAgeMin || 30);
   freedBytes += zipRes.freedBytes;
 
-  // 2. Sweep media-cache by age & total size cap (LRU by mtime)
+  // 2. Sweep media-cache AND inline-media by age & combined total size cap (LRU by mtime)
   const maxAgeMs = Math.max(1, Number(settings.mediaCacheMaxAgeDays || 14)) * 86400 * 1000;
   const maxBytes = Math.max(20, Number(settings.mediaCacheMaxMb || 300)) * 1024 * 1024;
-  const entries = new Map(); // hash -> { bin, meta, size, mtimeMs }
+  const entries = new Map(); // key -> { files: string[], size, mtimeMs, valid: boolean }
   try {
     for (const name of fs.readdirSync(MEDIA_CACHE_DIR)) {
       const full = path.join(MEDIA_CACHE_DIR, name);
+      if (name.includes('.tmp.')) {
+        try {
+          const st = fs.statSync(full);
+          if (purgeAllMedia || now - st.mtimeMs > 300000) {
+            fs.unlinkSync(full);
+            freedBytes += st.size;
+          }
+        } catch {}
+        continue;
+      }
       const m = name.match(/^([a-f0-9]{40})\.(bin|json)$/);
       if (!m) continue;
       let st;
@@ -918,23 +1231,46 @@ function runCacheCleanup({ purgeAllMedia = false, purgeAllFeed = false, reason =
       if (!st.isFile()) continue;
       const hash = m[1];
       const ext = m[2];
-      let item = entries.get(hash);
+      const key = `mc:${hash}`;
+      let item = entries.get(key);
       if (!item) {
-        item = { hash, bin: '', meta: '', size: 0, mtimeMs: st.mtimeMs };
-        entries.set(hash, item);
+        item = { key, bin: '', meta: '', files: [], size: 0, mtimeMs: st.mtimeMs, valid: false };
+        entries.set(key, item);
       }
       if (ext === 'bin') {
         item.bin = full;
         item.mtimeMs = st.mtimeMs;
+        item.valid = true;
       } else {
         item.meta = full;
       }
+      item.files.push(full);
       item.size += st.size;
     }
   } catch {}
 
-  const deletePair = (item) => {
-    for (const f of [item.bin, item.meta]) {
+  try {
+    for (const name of fs.readdirSync(INLINE_MEDIA_DIR)) {
+      const full = path.join(INLINE_MEDIA_DIR, name);
+      let st;
+      try { st = fs.statSync(full); } catch { continue; }
+      if (!st.isFile()) continue;
+      if (name.includes('.tmp.')) {
+        if (purgeAllMedia || now - st.mtimeMs > 300000) {
+          try {
+            fs.unlinkSync(full);
+            freedBytes += st.size;
+          } catch {}
+        }
+        continue;
+      }
+      const key = `inl:${name}`;
+      entries.set(key, { key, files: [full], size: st.size, mtimeMs: st.mtimeMs, valid: true });
+    }
+  } catch {}
+
+  const deleteEntry = (item) => {
+    for (const f of item.files) {
       if (!f) continue;
       try {
         const s = fs.statSync(f).size;
@@ -942,14 +1278,16 @@ function runCacheCleanup({ purgeAllMedia = false, purgeAllFeed = false, reason =
         freedBytes += s;
       } catch {}
     }
+    if (item.key.startsWith('inl:')) mediaHotLru.delete(item.key);
+    else if (item.key.startsWith('mc:')) mediaHotLru.delete(item.key.slice(3));
     deletedMediaFiles++;
   };
 
   const survivors = [];
   let survivorBytes = 0;
   for (const item of entries.values()) {
-    if (purgeAllMedia || now - item.mtimeMs > maxAgeMs || !item.bin) {
-      deletePair(item);
+    if (purgeAllMedia || now - item.mtimeMs > maxAgeMs || !item.valid) {
+      deleteEntry(item);
     } else {
       survivors.push(item);
       survivorBytes += item.size;
@@ -961,15 +1299,20 @@ function runCacheCleanup({ purgeAllMedia = false, purgeAllFeed = false, reason =
     const targetBytes = Math.floor(maxBytes * 0.85);
     for (const item of survivors) {
       if (survivorBytes <= targetBytes) break;
-      deletePair(item);
+      deleteEntry(item);
       survivorBytes -= item.size;
     }
   }
 
-  // 3. Prune expired feed_cache, ip_bans & excess audit_logs (archive_docs untouched!)
+  if (purgeAllMedia) {
+    mediaHotLru.clear();
+  }
+
+  // 3. Prune expired feed_cache (keeping 7-day SWR grace window unless manual purgeAllFeed), ip_bans & excess audit_logs
   const dbRes = store.pruneMaintenance({
     auditLogMaxRows: settings.auditLogMaxRows || 2000,
     purgeAllFeed,
+    skipFeedPrune: Boolean(settings.offlineOnly) && !purgeAllFeed,
   });
 
   cleanupState.lastCleanupAt = now;
@@ -989,7 +1332,8 @@ function runCacheCleanup({ purgeAllMedia = false, purgeAllFeed = false, reason =
   };
 }
 
-// Unified maintenance timer (every 5 min: sweep temp zips + run scheduled cache cleanup if due)
+// Unified maintenance timer (every 5 min: sweep temp zips + scheduled cache cleanup + 30-min proactive auth keep-alive)
+let lastAuthKeepAliveAt = 0;
 setInterval(() => {
   try {
     const settings = store.getSettings();
@@ -999,6 +1343,10 @@ setInterval(() => {
       if (!cleanupState.lastCleanupAt || Date.now() - cleanupState.lastCleanupAt >= intervalMs) {
         runCacheCleanup({ reason: 'auto' });
       }
+    }
+    if (!settings.offlineOnly && (client.token || auth.canAutoRefresh()) && Date.now() - lastAuthKeepAliveAt >= 30 * 60 * 1000) {
+      lastAuthKeepAliveAt = Date.now();
+      auth.probe({ autoRefresh: true }).catch(() => {});
     }
   } catch {}
 }, 5 * 60 * 1000).unref();
@@ -1056,7 +1404,7 @@ async function runAdminArchiveExport(job) {
 
       const idxPrefix = String(i + 1).padStart(3, '0');
       const baseName = `${idxPrefix}_${doc.kind}_${safeName(doc.id)}_${safeName(title)}`;
-      htmlEntries.push({ kind: doc.kind, data, title });
+      htmlEntries.push(fmts.includes('html') ? { kind: doc.kind, data, title } : { kind: doc.kind, title });
 
       if (fmts.includes('md')) {
         const md =
@@ -1084,12 +1432,17 @@ async function runAdminArchiveExport(job) {
 
     const exportDate = toChinaDateStr(Date.now());
     const bundleTitle = `纸条本地归档全库导出_${exportDate}`;
+    const HTML_VOLUME_SIZE = 250;
+    const htmlVolumes = fmts.includes('html') ? Math.max(1, Math.ceil(htmlEntries.length / HTML_VOLUME_SIZE)) : 0;
+    const htmlTruncated = false;
+
     const readme = [
       `# ${bundleTitle}`,
       '',
       `- 导出时间：${new Date().toISOString().slice(0, 19).replace('T', ' ')}`,
       `- 收录总数：${docs.length} 篇`,
       `- 包含格式：${fmts.join(', ')}`,
+      `- 离线 HTML 分卷：${htmlVolumes ? `${htmlVolumes} 卷（每卷最多 ${HTML_VOLUME_SIZE} 篇，全量无截断）` : '未启用'}`,
       `- 本地图片内嵌：${packedImgs.size ? `${imageMap.size} 张` : '未启用或暂无缓存'}`,
       '',
       '## 目录清单',
@@ -1100,192 +1453,49 @@ async function runAdminArchiveExport(job) {
     zipEntries.unshift({ name: '00_README_归档总目.md', data: readme });
 
     if (fmts.includes('html')) {
-      const htmlSubset = htmlEntries.slice(0, 250);
-      zipEntries.unshift({
-        name: '00_全库离线合辑.html',
-        data: buildStandaloneHtml(htmlSubset, { title: bundleTitle, imageMap }),
-      });
+      for (let v = htmlVolumes - 1; v >= 0; v--) {
+        const start = v * HTML_VOLUME_SIZE;
+        const subset = htmlEntries.slice(start, start + HTML_VOLUME_SIZE);
+        const volName =
+          htmlVolumes === 1
+            ? '00_全库离线合辑.html'
+            : `00_全库离线合辑_第${String(v + 1).padStart(2, '0')}卷.html`;
+        const volTitle = htmlVolumes === 1 ? bundleTitle : `${bundleTitle}（第 ${v + 1}/${htmlVolumes} 卷）`;
+        zipEntries.unshift({
+          name: volName,
+          data: buildStandaloneHtml(subset, { title: volTitle, imageMap }),
+        });
+      }
     }
     if (fmts.includes('jsonl')) {
       zipEntries.push({ name: 'backup/archive_docs.jsonl', data: jsonlLines.join('\n') + '\n' });
       zipEntries.push({
         name: 'backup/manifest.json',
-        data: JSON.stringify({ exportedAt: Date.now(), total: docs.length, formats: fmts, images: imageMap.size }, null, 2),
+        data: JSON.stringify(
+          {
+            exportedAt: Date.now(),
+            total: docs.length,
+            formats: fmts,
+            images: imageMap.size,
+            htmlVolumes,
+            htmlTruncated,
+          },
+          null,
+          2
+        ),
       });
     }
 
     const zipBuf = buildZip(zipEntries);
     const filename = `${bundleTitle}_${docs.length}篇.zip`;
-    const zipPath = path.join(TMP_ZIP_DIR, `admin_${job.id}.zip`);
-    fs.writeFileSync(zipPath, zipBuf);
-    job.zipPath = zipPath;
+    // Keep transiently in memory only (zero disk storage); auto-released on download or 5m sweep
+    job.zipBuffer = zipBuf;
     job.filename = filename;
     job.sizeBytes = zipBuf.length;
     job.status = 'done';
   } catch (e) {
     job.status = 'error';
     job.error = (e && e.message) || 'export_failed';
-  }
-}
-
-async function runDownloadJob(job) {
-  job.status = 'running';
-  try {
-    let targetItems = [];
-    let bundleTitle = job.title || '纸条文库精选打包';
-
-    if (job.scope === 'collection' && job.targetId) {
-      const { numeric } = resolveNumericId(job.targetId);
-      const detail = await getFeedWithCache(`col:d:${numeric}`, () =>
-        auth.callUpstreamH5('/api/content/seminar/getSeminarDetailNoContentList', { method: 'GET', params: { seminarId: numeric } })
-      );
-      bundleTitle = (detail && detail.name) || `合集_${numeric}`;
-      let pageNo = 1;
-      let pages = 1;
-      while (pageNo <= pages && pageNo <= 15) {
-        const listData = await getFeedWithCache(`col:c:${numeric}:${pageNo}`, () =>
-          auth.callUpstreamH5('/api/content/seminar/getSeminarContentList', { method: 'GET', params: { seminarId: numeric, pageNo: String(pageNo) } })
-        );
-        pages = Number((listData && listData.pages) || 1);
-        for (const row of (listData && listData.list) || []) {
-          const aid = (row.article && row.article.id) || row.id;
-          if (aid) targetItems.push({ kind: 'article', id: String(aid) });
-        }
-        pageNo++;
-      }
-    } else if (job.scope === 'monthly' && job.targetId) {
-      const info = await getFeedWithCache(`mon:info:${job.targetId}`, () =>
-        auth.callUpstreamH5('/api/content/monthly/monthlyInfo', { method: 'GET', params: { monthlyId: Number(job.targetId) } })
-      );
-      bundleTitle = (info && info.name) || `月刊_${job.targetId}`;
-      for (const a of (info && info.contentList) || []) {
-        if (a && a.id) targetItems.push({ kind: 'article', id: String(a.id) });
-      }
-    } else if (Array.isArray(job.items)) {
-      targetItems = job.items
-        .filter((it) => it && it.id)
-        .map((it) => ({ kind: ['article', 'post', 'topic'].includes(it.kind) ? it.kind : 'article', id: String(it.id) }));
-    }
-
-    // Deduplicate & cap at 60 items per job
-    const seen = new Set();
-    targetItems = targetItems
-      .filter((it) => {
-        const k = `${it.kind}:${it.id}`;
-        if (seen.has(k)) return false;
-        seen.add(k);
-        return true;
-      })
-      .slice(0, 60);
-
-    job.total = targetItems.length;
-    if (!targetItems.length) throw new Error('empty_download_items');
-
-    const fetchedEntries = [];
-    const zipEntries = [];
-    const imageMap = new Map(); // url -> relative path in zip (images/xxx.jpg)
-    const downloadedImgUrls = new Set();
-
-    for (let i = 0; i < targetItems.length; i++) {
-      const it = targetItems[i];
-      try {
-        let data;
-        if (it.kind === 'post') data = await getPost(it.id);
-        else if (it.kind === 'topic') data = await getTopic(it.id);
-        else data = await getArticle(it.id);
-
-        const title =
-          it.kind === 'post'
-            ? data.conception || `${data.author || '练笔'}_${data.id}`
-            : it.kind === 'topic'
-            ? `作文题_${data.tags || data.id}`
-            : data.title || `文章_${data.id}`;
-
-        job.currentTitle = title;
-
-        // Optionally bundle images into ./images/
-        if (job.includeImages) {
-          const urls = extractImageUrls(
-            data.contentHtml || data.html || data.aiAnalysis || '',
-            [data.coverPic, ...(data.images || [])].filter(Boolean)
-          );
-          for (const u of urls) {
-            if (downloadedImgUrls.has(u) || !isAllowedMediaUrl(u)) continue;
-            downloadedImgUrls.add(u);
-            try {
-              const media = await getCachedMedia(u);
-              const h = crypto.createHash('sha1').update(u).digest('hex').slice(0, 12);
-              const ext = extFromContentType(media.contentType, u);
-              const rel = `images/${h}${ext}`;
-              imageMap.set(u, rel);
-              zipEntries.push({ name: rel, data: media.buffer });
-            } catch {}
-          }
-        }
-
-        const idxPrefix = String(i + 1).padStart(2, '0');
-        const baseFile = `${idxPrefix}_${safeName(title)}`;
-        fetchedEntries.push({ kind: it.kind, data, title, baseFile });
-
-        const fmts = job.formats && job.formats.length ? job.formats : ['md', 'html'];
-        if (fmts.includes('md')) {
-          const md =
-            it.kind === 'post'
-              ? buildPostMarkdown(data, { imageMap })
-              : it.kind === 'topic'
-              ? buildTopicMarkdown(data, { imageMap })
-              : buildMarkdown(data, data.contentHtml || '', { imageMap });
-          zipEntries.push({ name: `${baseFile}.md`, data: md });
-        }
-        if (fmts.includes('txt')) {
-          const txt =
-            it.kind === 'post'
-              ? buildPostTxt(data)
-              : it.kind === 'topic'
-              ? buildTopicTxt(data)
-              : buildTxt(data, data.contentHtml || '');
-          zipEntries.push({ name: `${baseFile}.txt`, data: txt });
-        }
-        if (fmts.includes('html')) {
-          const singleHtml = buildStandaloneHtml([{ kind: it.kind, data }], { title, imageMap });
-          zipEntries.push({ name: `${baseFile}.html`, data: singleHtml });
-        }
-      } catch {
-        job.failed++;
-      }
-      job.done = i + 1;
-    }
-
-    // Add combined Anthology HTML & README index
-    const readmeLines = [
-      `# ${bundleTitle}`,
-      '',
-      `- 导出时间：${new Date().toISOString().slice(0, 19).replace('T', ' ')}`,
-      `- 收录篇数：${fetchedEntries.length} 篇`,
-      '',
-      '## 目录',
-      '',
-      ...fetchedEntries.map((e, i) => `${i + 1}. ${e.title}`),
-      '',
-    ];
-    zipEntries.unshift({ name: '00_README.md', data: readmeLines.join('\n') });
-    zipEntries.unshift({
-      name: '00_合辑全文阅读.html',
-      data: buildStandaloneHtml(fetchedEntries, { title: bundleTitle, imageMap }),
-    });
-
-    const zipBuf = buildZip(zipEntries);
-    const filename = `${safeName(bundleTitle)}_${fetchedEntries.length}篇.zip`;
-    const zipPath = path.join(TMP_ZIP_DIR, `${job.id}.zip`);
-    fs.writeFileSync(zipPath, zipBuf);
-
-    job.zipPath = zipPath;
-    job.filename = filename;
-    job.sizeBytes = zipBuf.length;
-    job.status = 'done';
-  } catch (e) {
-    job.status = 'error';
-    job.error = (e && e.message) || 'pack_failed';
   }
 }
 
@@ -1345,18 +1555,35 @@ function sendJson(req, res, code, obj, extraHeaders = {}) {
   return sendCompressed(req, res, code, raw, 'application/json; charset=utf-8', extraHeaders);
 }
 
+function isPublicCorsRoute(req) {
+  const rawPath = String((req && req.url) || '').split('?')[0];
+  if (!rawPath.startsWith('/api/v1/')) return false;
+  if (rawPath.startsWith('/api/v1/self/') || rawPath.startsWith('/api/v1/gate/')) return false;
+  return true;
+}
+
 function sendCompressed(req, res, code, buf, contentType, extraHeaders = {}) {
   const payload = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf || ''), 'utf8');
   const headers = {
-    'content-type': contentType,
     'referrer-policy': 'no-referrer',
     'x-content-type-options': 'nosniff',
     'x-frame-options': 'SAMEORIGIN',
-    'access-control-allow-origin': '*',
-    'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
-    'access-control-allow-headers': 'Content-Type, Authorization, X-Admin-Token, X-Visitor-Token',
     ...extraHeaders,
   };
+  if (contentType) headers['content-type'] = contentType;
+  if (isPublicCorsRoute(req)) {
+    headers['access-control-allow-origin'] = '*';
+    headers['access-control-allow-methods'] = 'GET, POST, OPTIONS';
+    headers['access-control-allow-headers'] = 'Content-Type, X-Visitor-Token';
+  }
+
+  // RFC 9110: 204 / 304 responses MUST NOT include a Content-Length header or message body
+  if (code === 204 || code === 304) {
+    delete headers['content-type'];
+    delete headers['content-length'];
+    res.writeHead(code, headers);
+    return res.end();
+  }
 
   // Fast ETag / 304 validation to cut Cloudflare Tunnel egress on repeat reads
   const cc = String(headers['cache-control'] || '').toLowerCase();
@@ -1400,6 +1627,16 @@ const staticMemCache = new Map();
 let cachedIndexHtml = { mtimeMs: 0, text: '' };
 
 function readIndexHtmlTemplate() {
+  if (IS_SEA && SEA_MOD && SEA_ASSET_KEYS && SEA_ASSET_KEYS.has('public/index.html')) {
+    if (cachedIndexHtml.text) return cachedIndexHtml.text;
+    try {
+      const text = Buffer.from(SEA_MOD.getRawAsset('public/index.html')).toString('utf8');
+      cachedIndexHtml = { mtimeMs: 1, text };
+      return text;
+    } catch {
+      return '';
+    }
+  }
   const indexFile = path.join(PUBLIC_DIR, 'index.html');
   try {
     const st = fs.statSync(indexFile);
@@ -1412,7 +1649,7 @@ function readIndexHtmlTemplate() {
   }
 }
 
-function serveSpaHtml(req, res, { adminBase = '' } = {}) {
+function serveSpaHtml(req, res, { adminBase = '', adminAuthed = false, extraHeaders = {} } = {}) {
   let html = readIndexHtmlTemplate();
   if (!html) {
     return sendCompressed(
@@ -1421,16 +1658,22 @@ function serveSpaHtml(req, res, { adminBase = '' } = {}) {
       200,
       '<!doctype html><meta charset="utf-8"><title>纸条文库</title><body style="font-family:sans-serif;padding:40px"><h2>前端尚未构建</h2><p>请在 <code>web/</code> 目录运行 <code>npm run build</code>。</p></body>',
       'text/html; charset=utf-8',
-      { 'cache-control': 'no-store' }
+      { 'cache-control': 'no-store', ...extraHeaders }
     );
   }
   if (adminBase) {
-    const script = `<script>window.__ZT_ADMIN_BASE__=${safeInlineJson(adminBase)};</script>`;
+    let script = `<script>window.__ZT_ADMIN_BASE__=${safeInlineJson(adminBase)};`;
+    if (adminAuthed) {
+      script += 'window.__ZT_ADMIN_AUTOLOGIN__=true;';
+    }
+    script += 'try{if(window.history&&window.history.replaceState){var u=new URL(window.location.href);if(u.searchParams.has("ticket")||u.searchParams.has("pwd")){u.searchParams.delete("ticket");u.searchParams.delete("pwd");window.history.replaceState(null,"",u.pathname+u.search+u.hash);}}}catch(e){}';
+    script += '</script>';
     html = html.replace('</head>', script + '</head>');
   } else {
     // Zero-RTT bootstrap & cached Home hydration directly in index.html over CF Tunnel!
     const settings = store.getSettings();
     const gateCheck = security.verifyVisitorRequest(req, settings);
+    const accountConfigured = Boolean(client.token || auth.canAutoRefresh() || settings.offlineOnly);
     const bootObj = {
       gateMode: settings.gateMode,
       unlocked: gateCheck.ok,
@@ -1440,9 +1683,11 @@ function serveSpaHtml(req, res, { adminBase = '' } = {}) {
       siteTitle: settings.siteTitle,
       siteSubtitle: settings.siteSubtitle,
       exposure: settings.exposure,
+      accountConfigured,
+      ...(isGenuineLocalhost(req) ? { localAdminEntry: vault.get().adminPath } : {}),
     };
     let inject = `<script>window.__ZT_BOOTSTRAP__=${safeInlineJson(bootObj)};`;
-    if (gateCheck.ok && settings.exposure && settings.exposure.home_daily) {
+    if (gateCheck.ok && accountConfigured && settings.exposure && settings.exposure.home_daily) {
       const dHit = store.getFeedCache('daily', true);
       if (dHit.hit && dHit.data) {
         const exHit = store.getFeedCache('daily:extracts', true);
@@ -1458,28 +1703,51 @@ function serveSpaHtml(req, res, { adminBase = '' } = {}) {
     inject += '</script>';
     html = html.replace('</head>', inject + '</head>');
   }
-  return sendCompressed(req, res, 200, html, 'text/html; charset=utf-8', { 'cache-control': 'no-store' });
+  return sendCompressed(req, res, 200, html, 'text/html; charset=utf-8', { 'cache-control': 'no-store', ...extraHeaders });
 }
 
 function serveStaticFile(req, res, relPath) {
-  const safeRel = path.normalize(relPath).replace(/^(\.\.[/\\])+/, '');
-  const full = path.join(PUBLIC_DIR, safeRel);
-  if (!full.startsWith(PUBLIC_DIR)) return false;
-  const isHashedAsset = safeRel.startsWith('assets' + path.sep) || safeRel.startsWith('assets/');
-  let cached = isHashedAsset ? staticMemCache.get(full) : null;
-  if (!cached) {
-    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) return false;
-    const ext = path.extname(full).toLowerCase();
-    const raw = fs.readFileSync(full);
-    const mime = MIME[ext] || 'application/octet-stream';
-    const etag = `W/"${raw.length.toString(16)}-${crypto.createHash('sha1').update(raw).digest('hex').slice(0, 12)}"`;
-    const compressible = /json|text|javascript|css|svg|xml/.test(mime) && raw.length > 1024;
-    const br = compressible ? zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } }) : null;
-    const gz = compressible ? zlib.gzipSync(raw, { level: 6 }) : null;
-    cached = { raw, br, gz, etag, mime };
-    if (isHashedAsset) {
-      if (staticMemCache.size >= 64) staticMemCache.clear();
-      staticMemCache.set(full, cached);
+  let isHashedAsset = false;
+  let cached = null;
+  if (IS_SEA && SEA_MOD && SEA_ASSET_KEYS) {
+    const normPosix = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!normPosix || normPosix.includes('..') || normPosix.includes('\0')) return false;
+    const assetKey = 'public/' + normPosix;
+    isHashedAsset = normPosix.startsWith('assets/');
+    cached = staticMemCache.get(assetKey) || null;
+    if (!cached) {
+      if (!SEA_ASSET_KEYS.has(assetKey)) return false;
+      const ext = path.extname(normPosix).toLowerCase();
+      const raw = Buffer.from(SEA_MOD.getRawAsset(assetKey));
+      const mime = MIME[ext] || 'application/octet-stream';
+      const etag = `W/"${raw.length.toString(16)}-${crypto.createHash('sha1').update(raw).digest('hex').slice(0, 12)}"`;
+      const compressible = /json|text|javascript|css|svg|xml/.test(mime) && raw.length > 1024;
+      const br = compressible ? zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } }) : null;
+      const gz = compressible ? zlib.gzipSync(raw, { level: 6 }) : null;
+      cached = { raw, br, gz, etag, mime };
+      if (staticMemCache.size >= 128) staticMemCache.clear();
+      staticMemCache.set(assetKey, cached);
+    }
+  } else {
+    const safeRel = path.normalize(relPath).replace(/^(\.\.[/\\])+/, '');
+    const full = path.join(PUBLIC_DIR, safeRel);
+    if (!full.startsWith(PUBLIC_DIR)) return false;
+    isHashedAsset = safeRel.startsWith('assets' + path.sep) || safeRel.startsWith('assets/');
+    cached = isHashedAsset ? staticMemCache.get(full) : null;
+    if (!cached) {
+      if (!fs.existsSync(full) || !fs.statSync(full).isFile()) return false;
+      const ext = path.extname(full).toLowerCase();
+      const raw = fs.readFileSync(full);
+      const mime = MIME[ext] || 'application/octet-stream';
+      const etag = `W/"${raw.length.toString(16)}-${crypto.createHash('sha1').update(raw).digest('hex').slice(0, 12)}"`;
+      const compressible = /json|text|javascript|css|svg|xml/.test(mime) && raw.length > 1024;
+      const br = compressible ? zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } }) : null;
+      const gz = compressible ? zlib.gzipSync(raw, { level: 6 }) : null;
+      cached = { raw, br, gz, etag, mime };
+      if (isHashedAsset) {
+        if (staticMemCache.size >= 64) staticMemCache.clear();
+        staticMemCache.set(full, cached);
+      }
     }
   }
   const cacheControl = isHashedAsset ? 'public, max-age=31536000, immutable' : 'public, max-age=3600';
@@ -1530,19 +1798,98 @@ function timingSafeStrEqual(a, b) {
 
 // ---------- Main HTTP Handler ----------
 const server = http.createServer(async (req, res) => {
-  const u = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  let u;
+  try {
+    u = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  } catch {
+    return sendJson(req, res, 400, { error: 'bad_request', message: '请求地址或 Host 头无效' });
+  }
   const p = u.pathname.replace(/\/+$/, '') || '/';
   const q = u.searchParams;
   const ip = getClientIp(req);
 
   try {
     if (req.method === 'OPTIONS') {
-      return sendCompressed(req, res, 204, '', 'text/plain', {});
+      return sendCompressed(req, res, 204, '', '', {});
     }
 
-    // Check IP ban first (except admin login from genuine localhost so admin cannot lock themselves out locally)
-    if (store.isIpBanned(ip) && !p.startsWith('/api/admin')) {
+    // Check IP ban first (exempt admin/local endpoints ONLY for genuine localhost connections)
+    if (store.isIpBanned(ip) && !(isGenuineLocalhost(req) && (p.startsWith('/api/admin') || p.startsWith('/api/local/')))) {
       return sendJson(req, res, 403, { error: 'ip_banned', message: '访问受限' });
+    }
+
+    const resolveInviteExpiresAt = (input = {}) => {
+      const hoursRaw = input.expiresInHours !== undefined ? input.expiresInHours : input.hours;
+      if (hoursRaw !== undefined && hoursRaw !== '' && hoursRaw !== null) {
+        const h = Number(hoursRaw);
+        if (Number.isFinite(h) && h > 0) return Date.now() + Math.round(h * 3600 * 1000);
+        if (Number.isFinite(h) && h === 0) return 0;
+      }
+      const daysRaw = input.expiresInDays !== undefined ? input.expiresInDays : input.days;
+      if (daysRaw !== undefined && daysRaw !== '' && daysRaw !== null) {
+        const d = Number(daysRaw);
+        if (Number.isFinite(d) && d > 0) return Date.now() + Math.round(d * 86400 * 1000);
+        if (Number.isFinite(d) && d === 0) return 0;
+      }
+      const abs = Number(input.expiresAt || 0);
+      return Number.isFinite(abs) && abs > 0 ? abs : 0;
+    };
+
+    // ==================== 0. LOCALHOST-ONLY UNAUTHENTICATED INVITE API ====================
+    if (p === '/api/local/invites' || p.startsWith('/api/local/invites/')) {
+      if (!isGenuineLocalhost(req)) {
+        store.logAudit({ ip, actor: 'blocked', event: 'local_invite_blocked', path: p, status: 403, detail: 'Rejected non-localhost / tunneled request' });
+        return sendJson(req, res, 403, { error: 'localhost_only', message: '该接口仅限本机直连请求' });
+      }
+      if (p === '/api/local/invites' && req.method === 'GET') {
+        return sendJson(req, res, 200, {
+          ok: true,
+          gateMode: store.getSettings().gateMode,
+          list: store.listInvites(),
+        });
+      }
+      if (p === '/api/local/invites' && req.method === 'POST') {
+        let body = {};
+        try { body = await readJsonBody(req); } catch {}
+        const merged = {
+          code: body.code !== undefined ? body.code : q.get('code') || '',
+          note: body.note !== undefined ? body.note : q.get('note') || '',
+          maxUses: body.maxUses !== undefined ? body.maxUses : (body.uses !== undefined ? body.uses : (q.get('maxUses') || q.get('uses') || 0)),
+          expiresInHours: body.expiresInHours !== undefined ? body.expiresInHours : (body.hours !== undefined ? body.hours : (q.get('expiresInHours') ?? q.get('hours'))),
+          expiresInDays: body.expiresInDays !== undefined ? body.expiresInDays : (body.days !== undefined ? body.days : (q.get('expiresInDays') ?? q.get('days'))),
+          expiresAt: body.expiresAt !== undefined ? body.expiresAt : q.get('expiresAt'),
+          enableGate: body.enableGate !== undefined ? body.enableGate : (body.enableInviteGate !== undefined ? body.enableInviteGate : q.get('enableGate')),
+        };
+        const expiresAt = resolveInviteExpiresAt(merged);
+        const created = store.createInvite({
+          code: String(merged.code || '').trim() || crypto.randomBytes(4).toString('hex').toUpperCase(),
+          note: String(merged.note || ''),
+          maxUses: Math.max(0, Number(merged.maxUses || 0)),
+          expiresAt,
+        });
+        if (merged.enableGate === true || merged.enableGate === 'true' || merged.enableGate === '1') {
+          store.updateSettings({ gateMode: 'invite' });
+        }
+        store.logAudit({ ip, actor: 'local_api', event: 'local_invite_created', path: p, status: 200, detail: created.code });
+        return sendJson(req, res, 200, {
+          ok: true,
+          code: created.code,
+          note: created.note,
+          maxUses: created.max_uses,
+          expiresAt: created.expires_at,
+          expiresAtIso: created.expires_at > 0 ? new Date(created.expires_at).toISOString() : null,
+          gateMode: store.getSettings().gateMode,
+          invite: created,
+        });
+      }
+      const mLocalInv = p.match(/^\/api\/local\/invites\/([^/]+)$/);
+      if (mLocalInv && req.method === 'DELETE') {
+        const code = decodeURIComponent(mLocalInv[1]);
+        const ok = store.deleteInvite(code);
+        store.logAudit({ ip, actor: 'local_api', event: 'local_invite_deleted', path: p, status: ok ? 200 : 404, detail: code });
+        return sendJson(req, res, ok ? 200 : 404, { ok });
+      }
+      return sendJson(req, res, 405, { error: 'method_not_allowed' });
     }
 
     // ==================== 1. ADMIN ENTRY & ADMIN API ====================
@@ -1551,7 +1898,27 @@ const server = http.createServer(async (req, res) => {
       if (!security.canAccessAdminEndpoint(req)) {
         return sendJson(req, res, 404, { error: 'not_found' });
       }
-      return serveSpaHtml(req, res, { adminBase: activeAdminPath });
+      const bootTicket = q.get('ticket') || '';
+      if (bootTicket && isGenuineLocalhost(req)) {
+        const lock = security.isAdminLocked(ip);
+        if (!lock.locked && vault.consumeBootTicket(bootTicket)) {
+          security.clearAdminFail(ip);
+          const token = vault.signToken({ role: 'admin' }, 'admin', 86400 * 7);
+          store.logAudit({ ip, actor: 'admin', event: 'admin_ticket_login_ok', path: p, status: 200 });
+          return serveSpaHtml(req, res, {
+            adminBase: activeAdminPath,
+            adminAuthed: true,
+            extraHeaders: {
+              'set-cookie': `zt_admin_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${86400 * 7}`,
+            },
+          });
+        }
+        if (!lock.locked) {
+          const rec = security.recordAdminFail(ip);
+          store.logAudit({ ip, actor: 'admin', event: 'admin_ticket_login_fail', path: p, status: 401, detail: `Fail #${rec.count}` });
+        }
+      }
+      return serveSpaHtml(req, res, { adminBase: activeAdminPath, adminAuthed: security.verifyAdminRequest(req).ok });
     }
 
     if (p.startsWith('/api/admin')) {
@@ -1567,7 +1934,8 @@ const server = http.createServer(async (req, res) => {
           return sendJson(req, res, 429, { error: 'locked', message: `尝试次数过多，请 ${lock.retryAfterSec} 秒后再试`, retryAfterSec: lock.retryAfterSec }, { 'retry-after': String(lock.retryAfterSec) });
         }
         const b = await readJsonBody(req);
-        if (!vault.verifyAdminPassword(b.password || '')) {
+        const pwdStr = typeof b.password === 'string' ? b.password : '';
+        if (!pwdStr || Buffer.byteLength(pwdStr, 'utf8') > 256 || !(await vault.verifyAdminPasswordAsync(pwdStr))) {
           const rec = security.recordAdminFail(ip);
           store.logAudit({ ip, actor: 'admin', event: 'admin_login_fail', path: p, status: 401, detail: `Fail #${rec.count}` });
           return sendJson(req, res, 401, { error: 'bad_password', message: '管理员密码错误', remainingTries: Math.max(0, 5 - rec.count) });
@@ -1581,6 +1949,11 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (p === '/api/admin/logout' && req.method === 'POST') {
+        // Revoke active stateless admin tokens by rotating adminSessionSecret when called by an authenticated admin
+        if (security.verifyAdminRequest(req).ok) {
+          vault.rotateAdminSessionSecret();
+          store.logAudit({ ip, actor: 'admin', event: 'admin_logout', path: p, status: 200, detail: 'adminSessionSecret rotated' });
+        }
         return sendJson(req, res, 200, { ok: true }, { 'set-cookie': 'zt_admin_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0' });
       }
 
@@ -1641,14 +2014,25 @@ const server = http.createServer(async (req, res) => {
         }
         if (req.method === 'PUT' || req.method === 'POST') {
           const b = await readJsonBody(req);
-          const updated = store.updateSettings(b);
           const vPatch = {};
           let newAdminPath = vault.get().adminPath;
           if (b.adminAccessMode === 'public_stealth' || b.adminAccessMode === 'localhost_only') {
             vPatch.adminAccessMode = b.adminAccessMode;
           }
-          if (typeof b.visitorPasscode === 'string' && b.visitorPasscode.trim().length >= 4) {
-            vPatch.visitorPasscode = b.visitorPasscode.trim();
+          if (b.visitorPasscode !== undefined) {
+            const trimmedPass = typeof b.visitorPasscode === 'string' ? b.visitorPasscode.trim() : '';
+            if (trimmedPass.length < 4 || trimmedPass.length > 64) {
+              return sendJson(req, res, 400, { error: 'bad_visitor_passcode', message: '访客口令长度需为 4~64 位' });
+            }
+            if (trimmedPass !== vault.get().visitorPasscode) {
+              vPatch.visitorPasscode = trimmedPass;
+              vPatch.visitorGateSecret = crypto.randomBytes(32).toString('hex');
+            }
+          }
+          if (b.newAdminPassword !== undefined && b.newAdminPassword !== '') {
+            if (typeof b.newAdminPassword !== 'string' || b.newAdminPassword.length < 8 || Buffer.byteLength(b.newAdminPassword, 'utf8') > 256) {
+              return sendJson(req, res, 400, { error: 'bad_admin_password', message: '管理员密码长度需为 8~256 字节' });
+            }
           }
           if (b.adminPath && b.adminPath !== vault.get().adminPath) {
             const clean = normalizeAdminPath(b.adminPath);
@@ -1656,8 +2040,9 @@ const server = http.createServer(async (req, res) => {
             vPatch.adminPath = clean;
             newAdminPath = clean;
           }
+          const updated = store.updateSettings(b);
           if (Object.keys(vPatch).length) vault.update(vPatch);
-          if (typeof b.newAdminPassword === 'string' && b.newAdminPassword.length >= 8) {
+          if (typeof b.newAdminPassword === 'string' && b.newAdminPassword !== '') {
             vault.setAdminPassword(b.newAdminPassword);
           }
           store.logAudit({ ip, actor: 'admin', event: 'settings_updated', path: p, status: 200, detail: Object.keys(b).join(',') });
@@ -1691,7 +2076,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (p === '/api/admin/zt-auth/save-profile' && req.method === 'POST') {
         const b = await readJsonBody(req);
-        const saved = auth.saveProfile({
+        let saved = auth.saveProfile({
           mobile: b.mobile,
           password: b.password,
           clearPassword: Boolean(b.clearPassword),
@@ -1701,11 +2086,19 @@ const server = http.createServer(async (req, res) => {
           specialVersion: b.specialVersion,
           deviceProfile: b.deviceProfile,
         });
+        let loginError = '';
+        if (!saved.state.hasToken && b.mobile && b.password && !b.token) {
+          const loginRes = await auth.passwordLogin(String(b.mobile).trim(), String(b.password));
+          saved = { ok: true, state: auth.state() };
+          if (!loginRes.ok) loginError = loginRes.msg || loginRes.error || '自动账密登录失败';
+        }
         store.logAudit({ ip, actor: 'admin', event: 'zt_profile_saved', path: p, status: 200 });
         const probe = b.probe !== false && saved.state.hasToken ? await auth.probe() : null;
+        if (saved.state.hasToken) setTimeout(() => warmupHotFeeds(), 200).unref();
         return sendJson(req, res, 200, {
           ok: true,
           probe,
+          ...(loginError ? { loginError } : {}),
           account: {
             hasToken: saved.state.hasToken,
             uidPlain: saved.state.uid,
@@ -1729,6 +2122,7 @@ const server = http.createServer(async (req, res) => {
         if (!b.token) return sendJson(req, res, 400, { error: 'missing_token' });
         auth.setManualToken(b.token, b.encryptUserId || b.uid || '');
         store.logAudit({ ip, actor: 'admin', event: 'zt_token_updated', path: p, status: 200 });
+        setTimeout(() => warmupHotFeeds(), 200).unref();
         return sendJson(req, res, 200, { ok: true, probe: await auth.probe() });
       }
       if (p === '/api/admin/zt-auth/sms-send' && req.method === 'POST') {
@@ -1747,12 +2141,14 @@ const server = http.createServer(async (req, res) => {
         const b = await readJsonBody(req);
         const r = await auth.smsLogin(String(b.mobile || '').trim(), String(b.code || '').trim());
         store.logAudit({ ip, actor: 'admin', event: 'zt_sms_login', path: p, status: r.ok ? 200 : 502 });
+        if (r.ok) setTimeout(() => warmupHotFeeds(), 200).unref();
         return sendJson(req, res, r.ok ? 200 : 502, r.ok ? r : { ...r, message: (r.tries && r.tries[0] && r.tries[0].msg) || '短信验证码登录失败' });
       }
       if (p === '/api/admin/zt-auth/password-login' && req.method === 'POST') {
         const b = await readJsonBody(req);
         const r = await auth.passwordLogin(String(b.mobile || '').trim(), String(b.password || ''));
         store.logAudit({ ip, actor: 'admin', event: 'zt_pwd_login', path: p, status: r.ok ? 200 : 502 });
+        if (r.ok) setTimeout(() => warmupHotFeeds(), 200).unref();
         return sendJson(req, res, r.ok ? 200 : 502, r.ok ? r : { ...r, message: r.msg || r.error || '账密登录失败，请核对手机号与密码' });
       }
       if (p === '/api/admin/zt-auth/password-set' && req.method === 'POST') {
@@ -1762,8 +2158,14 @@ const server = http.createServer(async (req, res) => {
         return sendJson(req, res, r.ok ? 200 : 502, r);
       }
       if (p === '/api/admin/zt-auth/refresh' && req.method === 'POST') {
-        const r = await auth.refresh();
+        const r = await auth.refresh({ force: true });
+        if (r.ok) setTimeout(() => warmupHotFeeds(), 200).unref();
         return sendJson(req, res, r.ok ? 200 : 400, r);
+      }
+      if (p === '/api/admin/zt-auth/logout' && req.method === 'POST') {
+        auth.logout();
+        store.logAudit({ ip, actor: 'admin', event: 'zt_logout', path: p, status: 200 });
+        return sendJson(req, res, 200, { ok: true });
       }
 
       // Throttle control
@@ -1785,7 +2187,7 @@ const server = http.createServer(async (req, res) => {
             code: b.code || crypto.randomBytes(4).toString('hex').toUpperCase(),
             note: b.note || '',
             maxUses: Number(b.maxUses || 0),
-            expiresAt: b.expiresInDays ? Date.now() + Number(b.expiresInDays) * 86400000 : Number(b.expiresAt || 0),
+            expiresAt: resolveInviteExpiresAt(b),
           });
           store.logAudit({ ip, actor: 'admin', event: 'invite_created', path: p, status: 200, detail: created.code });
           return sendJson(req, res, 200, { ok: true, invite: created });
@@ -1853,6 +2255,18 @@ const server = http.createServer(async (req, res) => {
         return sendJson(req, res, 200, r);
       }
       if (p === '/api/admin/archive/export' && req.method === 'POST') {
+        sweepTempZips(5);
+        for (const existing of adminExportJobs.values()) {
+          if (existing.status === 'queued' || existing.status === 'running') {
+            return sendJson(req, res, 409, { error: 'export_in_progress', jobId: existing.id, message: '已有归档导出任务正在进行中' });
+          }
+        }
+        while (adminExportJobs.size >= 3) {
+          const oldestKey = adminExportJobs.keys().next().value;
+          const oldest = adminExportJobs.get(oldestKey);
+          if (oldest) oldest.zipBuffer = null;
+          adminExportJobs.delete(oldestKey);
+        }
         const b = await readJsonBody(req);
         const jobId = crypto.randomBytes(8).toString('hex');
         const job = {
@@ -1867,7 +2281,7 @@ const server = http.createServer(async (req, res) => {
           currentTitle: '',
           filename: '',
           sizeBytes: 0,
-          zipPath: '',
+          zipBuffer: null,
           error: '',
           createdAt: Date.now(),
         };
@@ -1881,17 +2295,20 @@ const server = http.createServer(async (req, res) => {
         const job = adminExportJobs.get(mExp[1]);
         if (!job) return sendJson(req, res, 404, { error: 'job_not_found' });
         if (mExp[2]) {
-          if (job.status !== 'done' || !job.zipPath || !fs.existsSync(job.zipPath)) {
+          if (job.status !== 'done' || !Buffer.isBuffer(job.zipBuffer)) {
             return sendJson(req, res, 409, { error: 'job_not_ready', status: job.status });
           }
-          const stat = fs.statSync(job.zipPath);
+          const buf = job.zipBuffer;
+          job.zipBuffer = null;
+          adminExportJobs.delete(job.id);
           res.writeHead(200, {
             'content-type': 'application/zip',
-            'content-length': stat.size,
+            'content-length': buf.length,
             'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(job.filename || 'zhitiao_archive.zip')}`,
+            'cache-control': 'private, no-store, no-transform',
             'referrer-policy': 'no-referrer',
           });
-          return fs.createReadStream(job.zipPath).pipe(res);
+          return res.end(buf);
         }
         return sendJson(req, res, 200, {
           id: job.id,
@@ -1982,6 +2399,8 @@ const server = http.createServer(async (req, res) => {
           siteTitle: settings.siteTitle,
           siteSubtitle: settings.siteSubtitle,
           exposure: settings.exposure,
+          accountConfigured: Boolean(client.token || auth.canAutoRefresh() || settings.offlineOnly),
+          ...(isGenuineLocalhost(req) ? { localAdminEntry: vault.get().adminPath } : {}),
         }, extra);
       }
 
@@ -2013,15 +2432,18 @@ const server = http.createServer(async (req, res) => {
             store.logAudit({ ip, actor: 'visitor', event: 'gate_invite_fail', path: p, status: 401, detail: resInv.reason });
             return sendJson(req, res, 401, { error: resInv.reason, message: msgMap[resInv.reason] || '邀请码无效' });
           }
-          const token = vault.signToken({ gm: 'invite', ic: resInv.code }, 'visitor', 86400 * 30);
+          const ttlSec = resInv.expiresAt > 0
+            ? Math.max(1, Math.ceil((resInv.expiresAt - Date.now()) / 1000))
+            : 86400 * 30;
+          const token = vault.signToken({ gm: 'invite', ic: resInv.code }, 'visitor', ttlSec);
           store.logAudit({ ip, actor: 'visitor', event: 'gate_invite_ok', path: p, status: 200, detail: resInv.code });
-          return sendJson(req, res, 200, { ok: true, token }, {
-            'set-cookie': `zt_visitor_token=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${86400 * 30}`,
+          return sendJson(req, res, 200, { ok: true, token, expiresAt: resInv.expiresAt || 0 }, {
+            'set-cookie': `zt_visitor_token=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${ttlSec}`,
           });
         }
       }
 
-      // Per-IP rate limiting + Visitor Gate enforcement
+      // Per-IP rate limiting + Visitor Gate enforcement (all visitor exports/PDFs/ZIPs execute 100% client-side with zero server storage)
       const rl = security.checkRateLimit(`api:${ip}`, Number(settings.rateLimitPerMin || 120), 60 * 1000);
       if (!rl.ok) {
         return sendJson(req, res, 429, { error: 'rate_limited', message: '请求过于频繁，请稍后再试' }, { 'retry-after': String(rl.retryAfterSec) });
@@ -2048,12 +2470,41 @@ const server = http.createServer(async (req, res) => {
           getFeedWithCache('daily:extracts', () => auth.callUpstreamH5('/api/content/dailyExtracts/list', { method: 'POST', body: {} }), { ttlSec: 1800 }).catch(() => []),
           getFeedWithCache('daily:hot:1:12', () => auth.callUpstreamH5('/api/content/dailyRecommend/getHots', { method: 'GET', params: { pageNum: 1, pageSize: 12 } }), { ttlSec: 1200 }).catch(() => ({ hasMore: false, list: [] })),
         ]);
-        return sendJson(req, res, 200, { daily, extracts: Array.isArray(extracts) ? extracts : [], hot }, apiCacheHeaders(settings, 120, 300));
+        let finalDaily = daily;
+        let isLocalFallback = false;
+        if (!finalDaily) {
+          const archived = store.listArchive({ kind: 'article', limit: 12 });
+          const hits = Array.isArray(archived && archived.hits) ? archived.hits : [];
+          if (hits.length > 0) {
+            const toCard = (row) => ({
+              id: row.item_id,
+              title: row.title || '本地归档素材',
+              subtitle: row.subtitle || row.snippet || '',
+              author: row.author || '纸条归档',
+              coverPic: row.cover_pic || '',
+              cardTitle: '本地归档',
+            });
+            const cards = hits.map(toCard);
+            finalDaily = sanitizeOut({
+              _localFallback: true,
+              scheduleList: [
+                {
+                  scheduleDate: Date.now(),
+                  themeArticle: cards[0],
+                  hotArticleList: cards.slice(1),
+                },
+              ],
+            });
+            isLocalFallback = true;
+          }
+        }
+        const cacheHdr = isLocalFallback ? { 'cache-control': 'no-store' } : apiCacheHeaders(settings, 120, 300);
+        return sendJson(req, res, 200, { daily: finalDaily, extracts: Array.isArray(extracts) ? extracts : [], hot }, cacheHdr);
       }
       if (p === '/api/v1/daily/stream') {
         requireFeature('home_daily');
-        const pageNum = Math.max(1, Number(q.get('page') || 1));
-        const pageSize = Math.min(Math.max(6, Number(q.get('size') || 12)), 24);
+        const pageNum = clampInt(q.get('page'), 1, 1, 200);
+        const pageSize = clampInt(q.get('size'), 12, 6, 24);
         const data = await getFeedWithCache(
           `daily:stream:${pageNum}:${pageSize}`,
           async () => {
@@ -2172,8 +2623,8 @@ const server = http.createServer(async (req, res) => {
       }
       if (p === '/api/v1/daily/hot') {
         requireFeature('home_daily');
-        const pageNum = Number(q.get('page') || 1);
-        const pageSize = Math.min(Number(q.get('size') || 10), 40);
+        const pageNum = clampInt(q.get('page'), 1, 1, 200);
+        const pageSize = clampInt(q.get('size'), 10, 1, 40);
         const data = await getFeedWithCache(`daily:hot:${pageNum}:${pageSize}`, () =>
           auth.callUpstreamH5('/api/content/dailyRecommend/getHots', { method: 'GET', params: { pageNum, pageSize } })
         );
@@ -2189,8 +2640,8 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/v1/discover/feed') {
         requireFeature('discover');
         const channel = String(q.get('channel') || 'featured').trim();
-        const page = Math.max(1, Number(q.get('page') || 1));
-        const size = Math.min(Math.max(6, Number(q.get('size') || 18)), 30);
+        const page = clampInt(q.get('page'), 1, 1, 200);
+        const size = clampInt(q.get('size'), 18, 6, 30);
         const grade = String(q.get('grade') || '2').trim();
         const cacheKey = `disc:feed:${channel}:p${page}:s${size}:g${grade}`;
 
@@ -2367,8 +2818,8 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/v1/fanwen/material') {
         requireFeature('discover');
         const requestCode = String(q.get('requestCode') || 'classicShortSentence');
-        const pageNum = Number(q.get('page') || 1);
-        const pageSize = Math.min(Number(q.get('size') || 12), 40);
+        const pageNum = clampInt(q.get('page'), 1, 1, 200);
+        const pageSize = clampInt(q.get('size'), 12, 1, 40);
         const data = await getFeedWithCache(`fw:mat:${requestCode}:${pageNum}:${pageSize}`, () =>
           auth.callUpstreamH5('/api/content/kingkong/materialArticleContentList', { method: 'GET', params: { requestCode, pageNum, pageSize } })
         );
@@ -2378,8 +2829,8 @@ const server = http.createServer(async (req, res) => {
         requireFeature('search');
         const word = String(q.get('word') || q.get('q') || '').trim();
         if (!word) return sendJson(req, res, 400, { error: 'missing_param' });
-        const pageNum = Number(q.get('page') || 1);
-        const pageSize = Math.min(Number(q.get('size') || 12), 40);
+        const pageNum = clampInt(q.get('page'), 1, 1, 200);
+        const pageSize = clampInt(q.get('size'), 12, 1, 40);
         const data = await getFeedWithCache(`fw:s:${word}:${pageNum}:${pageSize}`, () =>
           auth.callUpstreamH5('/api/content/modelSource/searchV2', { method: 'GET', params: { word, pageNum, pageSize }, priority: true })
         );
@@ -2391,9 +2842,9 @@ const server = http.createServer(async (req, res) => {
         requireFeature('search');
         const word = String(q.get('word') || q.get('q') || '').trim();
         if (!word) return sendJson(req, res, 400, { error: 'missing_param' });
-        const type = Number(q.get('type') || 2);
-        const pageNum = Number(q.get('page') || 1);
-        const pageSize = Math.min(Number(q.get('size') || 12), 40);
+        const type = clampInt(q.get('type'), 2, 0, 20);
+        const pageNum = clampInt(q.get('page'), 1, 1, 200);
+        const pageSize = clampInt(q.get('size'), 12, 1, 40);
         const data = await getFeedWithCache(`s:${word}:${type}:${pageNum}:${pageSize}`, () =>
           auth.callUpstreamH5('/api/content/article/search', { method: 'POST', body: { word, type, pageNum, pageSize }, priority: true })
         );
@@ -2403,9 +2854,9 @@ const server = http.createServer(async (req, res) => {
         requireFeature('search');
         const word = String(q.get('word') || q.get('q') || '').trim();
         if (!word) return sendJson(req, res, 400, { error: 'missing_param' });
-        const type = Number(q.get('type') || 2);
-        const pageNum = Number(q.get('page') || 1);
-        const pageSize = Math.min(Number(q.get('size') || 12), 40);
+        const type = clampInt(q.get('type'), 2, 0, 20);
+        const pageNum = clampInt(q.get('page'), 1, 1, 200);
+        const pageSize = clampInt(q.get('size'), 12, 1, 40);
         const data = await getFeedWithCache(`s3:${word}:${type}:${pageNum}:${pageSize}`, () =>
           auth.callUpstreamH5('/api/content/composite/search3', { method: 'GET', params: { word, type, pageNum, pageSize }, priority: true })
         );
@@ -2415,8 +2866,8 @@ const server = http.createServer(async (req, res) => {
         requireFeature('search');
         const word = String(q.get('word') || q.get('q') || '').trim();
         if (!word) return sendJson(req, res, 400, { error: 'missing_param' });
-        const pageNum = Number(q.get('page') || 1);
-        const pageSize = Math.min(Number(q.get('size') || 12), 40);
+        const pageNum = clampInt(q.get('page'), 1, 1, 200);
+        const pageSize = clampInt(q.get('size'), 12, 1, 40);
         const data = await getFeedWithCache(`ps:${word}:${pageNum}:${pageSize}`, () =>
           auth.callUpstreamH5('/api/content/paragraph/search3', { method: 'GET', params: { word, pageNum, pageSize }, priority: true })
         );
@@ -2426,107 +2877,470 @@ const server = http.createServer(async (req, res) => {
         requireFeature('local_archive_search');
         const kw = String(q.get('q') || q.get('word') || '').trim();
         const kind = String(q.get('kind') || '').trim();
-        if (!kw) return sendJson(req, res, 200, store.listArchive({ kind, limit: q.get('limit') || 20, offset: q.get('offset') || 0 }));
+        if (!kw) return sendJson(req, res, 200, sanitizeOut(store.listArchive({ kind, limit: q.get('limit') || 20, offset: q.get('offset') || 0 })));
         const out = store.searchArchive(kw, { kind, limit: q.get('limit') || 20, offset: q.get('offset') || 0 });
-        return sendJson(req, res, 200, { ok: true, ...out });
+        return sendJson(req, res, 200, sanitizeOut({ ok: true, ...out }));
       }
       if (p === '/api/v1/archive/recent') {
         requireFeature('local_archive_search');
-        return sendJson(req, res, 200, store.listArchive({ kind: q.get('kind') || '', limit: q.get('limit') || 24, offset: q.get('offset') || 0 }));
+        return sendJson(req, res, 200, sanitizeOut(store.listArchive({ kind: q.get('kind') || '', limit: q.get('limit') || 24, offset: q.get('offset') || 0 })));
+      }
+      if (p === '/api/v1/search/facets' && req.method === 'GET') {
+        if (!exp.search && !exp.local_archive_search) requireFeature('search');
+        return sendJson(req, res, 200, { ok: true, ...store.getSearchFacets() }, apiCacheHeaders(settings, 60, 300));
+      }
+      if (p === '/api/v1/search/advanced' && (req.method === 'POST' || req.method === 'GET')) {
+        const rawSpec =
+          req.method === 'POST'
+            ? await readJsonBody(req)
+            : {
+                q: q.get('q') || q.get('word') || '',
+                source: q.get('source') || 'hybrid',
+                sort: q.get('sort') || 'relevance',
+                page: Number(q.get('page') || 1),
+                size: Number(q.get('size') || 24),
+              };
+        const spec = normalizeAdvancedSpec(rawSpec || {});
+        if (spec.regexError) {
+          return sendJson(req, res, 400, {
+            error: spec.regexError,
+            message: spec.regexError === 'regex_unsafe_quantifier' ? '正则表达式包含不安全的嵌套量词，请简化后再试' : '正则表达式语法有误，请检查',
+          });
+        }
+
+        const t0 = Date.now();
+        let effectiveSource = spec.source;
+        if (spec.archivedOnly || settings.offlineOnly || !exp.search) {
+          effectiveSource = 'local';
+        }
+        if (effectiveSource === 'local') {
+          requireFeature('local_archive_search');
+        } else {
+          requireFeature('search');
+          if (effectiveSource === 'hybrid' && !exp.local_archive_search) {
+            effectiveSource = 'online';
+          }
+        }
+
+        // Synthesize upstream seed word even when user only sets author/region/year/category/genre filters
+        const seedParts = [
+          ...spec.exactPhrases,
+          ...spec.mustWords,
+          ...spec.generalWords,
+          ...spec.titleWords,
+          ...spec.bodyWords,
+          ...spec.anyWords.slice(0, 2),
+          ...spec.authors.slice(0, 1),
+          ...spec.regions.slice(0, 1),
+          ...spec.examYears.slice(0, 1),
+          ...spec.categories.slice(0, 1),
+          ...spec.genres.slice(0, 1),
+        ].filter(Boolean);
+        const seedWord = [...new Set(seedParts)].slice(0, 3).join(' ').trim();
+
+        if (!seedWord && !spec.ids.length && effectiveSource !== 'local') {
+          if (exp.local_archive_search) effectiveSource = 'local';
+        }
+
+        const candidateMap = new Map(); // uid -> { item, fullBody }
+
+        const mergeCandidate = (item, fullBody = '') => {
+          if (!item || !item.id || !item.kind) return;
+          if (store.isIdBlacklisted(item.kind, item.id)) return;
+          const uid = `${item.kind}:${item.id}`;
+          const prev = candidateMap.get(uid);
+          if (!prev) {
+            candidateMap.set(uid, { item, fullBody: fullBody || item.snippet || '' });
+            return;
+          }
+          const a = prev.item;
+          const cats = [...new Set([...(a.categories || []), ...(item.categories || [])])];
+          const merged = {
+            ...a,
+            title: a.title || item.title,
+            subtitle: a.subtitle || item.subtitle,
+            author: a.author && a.author !== '纸条君' ? a.author : item.author || a.author,
+            coverPic: a.coverPic || item.coverPic,
+            categories: cats,
+            grades: a.grades || item.grades,
+            snippet: (a.snippet || '').length >= (item.snippet || '').length ? a.snippet : item.snippet,
+            wordCount: Math.max(a.wordCount || 0, item.wordCount || 0),
+            dateTs: a.dateTs || item.dateTs || 0,
+            archivedAt: Math.max(a.archivedAt || 0, item.archivedAt || 0),
+            isArchived: Boolean(a.isArchived || item.isArchived),
+            hasCover: Boolean(a.hasCover || item.hasCover),
+            hasImages: Boolean(a.hasImages || item.hasImages),
+            hasNotes: Boolean(a.hasNotes || item.hasNotes),
+            hasAudio: Boolean(a.hasAudio || item.hasAudio),
+            isQuote: Boolean(a.isQuote || item.isQuote),
+            isModelEssay: Boolean(a.isModelEssay || item.isModelEssay),
+            hotScore: Math.max(a.hotScore || 0, item.hotScore || 0),
+            praiseCount: Math.max(a.praiseCount || 0, item.praiseCount || 0),
+            collectCount: Math.max(a.collectCount || 0, item.collectCount || 0),
+            exampleNum: Math.max(a.exampleNum || 0, item.exampleNum || 0),
+            score: Math.max(a.score || 0, item.score || 0),
+          };
+          const bestBody = (prev.fullBody || '').length >= (fullBody || '').length ? prev.fullBody : fullBody;
+          candidateMap.set(uid, { item: merged, fullBody: bestBody });
+        };
+
+        const enrichFromLocal = (item, rawBody = '') => {
+          const doc = store.docs.get(`${item.kind}:${item.id}`);
+          if (!doc) return { item, fullBody: rawBody || item.snippet || '' };
+          return {
+            item: {
+              ...item,
+              author: item.author || doc.author,
+              coverPic: item.coverPic || doc.cover_pic,
+              categories: [...new Set([...(item.categories || []), ...(doc.tags_list || [])])],
+              grades: item.grades || doc.grades || '',
+              wordCount: Math.max(item.wordCount || 0, doc.word_count || 0),
+              dateTs: item.dateTs || doc.source_ts || 0,
+              archivedAt: doc.archived_at || 0,
+              isArchived: true,
+              hasCover: Boolean(item.hasCover || doc.has_cover),
+              hasImages: Boolean(item.hasImages || doc.has_images),
+              hasNotes: Boolean(item.hasNotes || doc.has_notes),
+              hasAudio: Boolean(item.hasAudio || doc.has_audio),
+              isQuote: Boolean(item.isQuote || doc.is_quote),
+              isModelEssay: Boolean(item.isModelEssay || doc.is_model_essay),
+              hotScore: Math.max(item.hotScore || 0, doc.hot_score || 0),
+              praiseCount: Math.max(item.praiseCount || 0, doc.praise_count || 0),
+              collectCount: Math.max(item.collectCount || 0, doc.collect_count || 0),
+            },
+            fullBody: doc.plain_text || rawBody || item.snippet || '',
+          };
+        };
+
+        const normalizeUpstreamRow = (row, channel, idx) => {
+          const baseScore = Math.max(1, 32 - idx * 0.65);
+          if (channel === 'fanwen' && row && row.topic && row.topic.id) {
+            const t = row.topic;
+            const cats = extractTagsList(t.tags || '作文真题', t);
+            const topicText = String(t.topic || '');
+            return enrichFromLocal(
+              {
+                uid: `topic:${t.id}`,
+                kind: 'topic',
+                subKind: 'topic',
+                id: String(t.id),
+                title: `作文题 · ${t.tags || t.id}`,
+                subtitle: topicText.slice(0, 120),
+                author: '纸条题库',
+                coverPic: '',
+                categories: cats,
+                grades: String(t.grades || ''),
+                snippet: topicText.slice(0, 180),
+                wordCount: topicText.replace(/\s+/g, '').length,
+                dateTs: 0,
+                archivedAt: 0,
+                isArchived: false,
+                hasCover: false,
+                hasImages: false,
+                hasNotes: false,
+                hasAudio: false,
+                isQuote: false,
+                isModelEssay: false,
+                hotScore: Number(t.exampleNum || 1) * 100,
+                praiseCount: 0,
+                collectCount: 0,
+                exampleNum: Number(t.exampleNum || 1),
+                score: baseScore,
+              },
+              topicText
+            );
+          }
+
+          if (channel === 'post' || (row && (row.paragraph || row.conception !== undefined || row.praiseCount !== undefined))) {
+            const pObj = (row && row.paragraph) || row;
+            if (!pObj || !pObj.id) return null;
+            const contentText = String(pObj.content || pObj.htmlContent || '').replace(/<[^>]+>/g, '').trim();
+            const title = pObj.conception || pObj.title || `${pObj.showName || pObj.author || '练笔'}的作品`;
+            const cats = extractTagsList((pObj.circle && pObj.circle.name) || '练笔', pObj);
+            const imgNum = Number(pObj.imgNum || (Array.isArray(pObj.images) ? pObj.images.length : 0)) || 0;
+            const praise = Number(pObj.praiseCount || pObj.praise_count || 0) || 0;
+            const collect = Number(pObj.collectCount || pObj.collect_count || 0) || 0;
+            return enrichFromLocal(
+              {
+                uid: `post:${pObj.id}`,
+                kind: 'post',
+                subKind: 'post',
+                id: String(pObj.id),
+                title,
+                subtitle: (pObj.circle && pObj.circle.name) || '',
+                author: pObj.showName || pObj.show_name || pObj.author || '匿名',
+                coverPic: '',
+                categories: cats,
+                grades: '',
+                snippet: contentText.slice(0, 180),
+                wordCount: contentText.replace(/\s+/g, '').length,
+                dateTs: Number(pObj.createTime || pObj.fistPublishTime || 0) || 0,
+                archivedAt: 0,
+                isArchived: false,
+                hasCover: false,
+                hasImages: imgNum > 0,
+                hasNotes: false,
+                hasAudio: false,
+                isQuote: false,
+                isModelEssay: false,
+                hotScore: Math.max(praise, collect),
+                praiseCount: praise,
+                collectCount: collect,
+                exampleNum: 0,
+                score: baseScore,
+              },
+              contentText
+            );
+          }
+
+          const a = (row && row.article) || row;
+          if (!a || !a.id) return null;
+          const cover = a.coverPic || a.cover_pic || a.impressionPic || '';
+          const rawContent = String(a.content || '').replace(/<[^>]+>/g, '').trim();
+          const cats = extractTagsList('', a);
+          const parsedT = parseQuoteTitle(a.title || '', { coverPic: cover, wordCount: Number(a.wordCount || 0) });
+          const isQuote = Boolean(
+            !cover &&
+              (parsedT.isQuote ||
+                channel === 'quote' ||
+                /句子|名言|金句/.test(String(a.primaryHomeContentCategory || a.categoryName || '')))
+          );
+          const isModel = Boolean(
+            channel === 'fanwen' ||
+              a.isModelEssay ||
+              cats.some((c) => /范文|议论文|记叙文/.test(c))
+          );
+          const subKind = isQuote ? 'quote' : isModel ? 'fanwen' : 'article';
+          const readNum = Number(a.readCount || a.readNum || 0) || 0;
+          const concern = Number(a.concernCount || 0) || 0;
+          const estWords =
+            Number(a.wordCount || 0) ||
+            (isQuote ? (parsedT.inlineText || String(a.title || '')).length : rawContent.replace(/\s+/g, '').length);
+          return enrichFromLocal(
+            {
+              uid: `article:${a.id}`,
+              kind: 'article',
+              subKind,
+              id: String(a.id),
+              title: String(a.title || ''),
+              subtitle: String(a.subtitle || ''),
+              author: String(a.author || '纸条君'),
+              coverPic: cover,
+              categories: cats,
+              grades: String(a.grades || a.articleLevel || ''),
+              snippet: rawContent.slice(0, 180) || String(a.subtitle || ''),
+              wordCount: estWords,
+              dateTs: Number(a.date || a.onlineTime || a.createTime || 0) || 0,
+              archivedAt: 0,
+              isArchived: false,
+              hasCover: Boolean(cover),
+              hasImages: Boolean(cover),
+              hasNotes: false,
+              hasAudio: false,
+              isQuote,
+              isModelEssay: isModel,
+              hotScore: Math.max(readNum, concern),
+              praiseCount: concern,
+              collectCount: concern,
+              exampleNum: 0,
+              score: baseScore + (channel === 'composite' ? 4 : 0),
+            },
+            rawContent
+          );
+        };
+
+        // 1. Local SQLite archive pool (in 'local' or 'hybrid' mode)
+        if (effectiveSource === 'local' || effectiveSource === 'hybrid') {
+          const localRes = store.advancedSearchArchive({ ...spec, page: 1, size: 500 });
+          for (const h of localRes.allHits || localRes.hits || []) {
+            const doc = store.docs.get(h.uid);
+            mergeCandidate(h, doc ? doc.plain_text : h.snippet);
+          }
+        }
+
+        // 2. Direct ID fetch when user explicitly queries id:xxxx in online/hybrid mode
+        if (spec.ids.length > 0 && effectiveSource !== 'local') {
+          await Promise.all(
+            spec.ids.slice(0, 5).map(async (targetId) => {
+              if (store.docs.has(`article:${targetId}`) || store.docs.has(`post:${targetId}`) || store.docs.has(`topic:${targetId}`)) {
+                return;
+              }
+              try {
+                const art = await getArticle(targetId);
+                if (art && art.id) {
+                  const enriched = normalizeUpstreamRow(art, 'material', 0);
+                  if (enriched) mergeCandidate({ ...enriched.item, score: 100 }, art.text || enriched.fullBody);
+                }
+              } catch {}
+            })
+          );
+        }
+
+        // 3. Bounded upstream multi-channel fan-out when online/hybrid & seedWord present
+        if ((effectiveSource === 'online' || effectiveSource === 'hybrid') && seedWord) {
+          const wantAll = spec.kinds.length === 0;
+          const maxUpPage = Math.min(Math.max(1, spec.page), 2);
+          const taskFns = [];
+          const fetchPageList = async (ch, fn) => {
+            try {
+              const resObj = await fn();
+              const arr = (resObj && resObj.list) || [];
+              arr.forEach((row, idx) => {
+                const norm = normalizeUpstreamRow(row, ch, idx);
+                if (norm) mergeCandidate(norm.item, norm.fullBody);
+              });
+            } catch {}
+          };
+
+          for (let upPage = 1; upPage <= maxUpPage; upPage++) {
+            const pNo = upPage;
+            if (wantAll || spec.kinds.includes('article') || spec.kinds.includes('quote')) {
+              taskFns.push(() =>
+                fetchPageList('composite', () =>
+                  getFeedWithCache(`adv:s3:${seedWord}:${pNo}`, () =>
+                    auth.callUpstreamH5('/api/content/composite/search3', {
+                      method: 'GET',
+                      params: { word: seedWord, type: 2, pageNum: pNo, pageSize: 24 },
+                      priority: true,
+                    })
+                  )
+                )
+              );
+            }
+            if (wantAll || spec.kinds.includes('article')) {
+              taskFns.push(() =>
+                fetchPageList('material', () =>
+                  getFeedWithCache(`adv:mat:${seedWord}:${pNo}`, () =>
+                    auth.callUpstreamH5('/api/content/article/search', {
+                      method: 'POST',
+                      body: { word: seedWord, type: 2, pageNum: pNo, pageSize: 24 },
+                      priority: true,
+                    })
+                  )
+                )
+              );
+            }
+            if (wantAll || spec.kinds.includes('quote')) {
+              taskFns.push(() =>
+                fetchPageList('quote', () =>
+                  getFeedWithCache(`adv:quo:${seedWord}:${pNo}`, () =>
+                    auth.callUpstreamH5('/api/content/article/search', {
+                      method: 'POST',
+                      body: { word: seedWord, type: 1, pageNum: pNo, pageSize: 20 },
+                      priority: true,
+                    })
+                  )
+                )
+              );
+            }
+            if (wantAll || spec.kinds.includes('fanwen') || spec.kinds.includes('topic')) {
+              taskFns.push(() =>
+                fetchPageList('fanwen', () =>
+                  getFeedWithCache(`adv:fw:${seedWord}:${pNo}`, () =>
+                    auth.callUpstreamH5('/api/content/modelSource/searchV2', {
+                      method: 'GET',
+                      params: { word: seedWord, pageNum: pNo, pageSize: 24 },
+                      priority: true,
+                    })
+                  )
+                )
+              );
+            }
+            if (wantAll || spec.kinds.includes('post')) {
+              taskFns.push(() =>
+                fetchPageList('post', () =>
+                  getFeedWithCache(`adv:post:${seedWord}:${pNo}`, () =>
+                    auth.callUpstreamH5('/api/content/paragraph/search3', {
+                      method: 'GET',
+                      params: { word: seedWord, pageNum: pNo, pageSize: 20 },
+                      priority: true,
+                    })
+                  )
+                )
+              );
+            }
+          }
+          // Bound upstream fan-out concurrency to 3 workers to prevent burst throttling
+          let cursor = 0;
+          const workerCount = Math.min(3, taskFns.length);
+          await Promise.all(
+            Array.from({ length: workerCount }, async () => {
+              while (cursor < taskFns.length) {
+                const fn = taskFns[cursor++];
+                await fn();
+              }
+            })
+          );
+        }
+
+        // 4. Unified complex filter + sort + paginate
+        const matched = [];
+        for (const { item, fullBody } of candidateMap.values()) {
+          if (!evaluateAdvancedFilter(item, fullBody, spec)) continue;
+          matched.push(item);
+        }
+        const sorted = sortSearchHits(matched, spec.sort);
+        const off = (spec.page - 1) * spec.size;
+        const pageList = sanitizeOut(sorted.slice(off, off + spec.size));
+
+        return sendJson(
+          req,
+          res,
+          200,
+          {
+            ok: true,
+            total: sorted.length,
+            page: spec.page,
+            size: spec.size,
+            hasMore: off + spec.size < sorted.length,
+            sourceUsed: effectiveSource,
+            seedWord,
+            took: Date.now() - t0,
+            list: pageList,
+          },
+          apiCacheHeaders(settings, 30, 120)
+        );
       }
 
-      // --- Articles, Audio, Download ---
-      const mArt = p.match(/^\/api\/v1\/article\/([^/]+)(\/(audio|download))?$/);
+      // --- Articles & Audio (exports run 100% client-side) ---
+      const mArt = p.match(/^\/api\/v1\/article\/([^/]+)(\/(audio))?$/);
       if (mArt) {
         requireFeature('article_detail');
         const id = decodeURIComponent(mArt[1]);
         const sub = mArt[3];
         if (sub === 'audio') {
-          requireFeature('audio_tts');
+          if (!exp.audio_tts && !exp.single_download && !exp.batch_download) {
+            requireFeature('audio_tts');
+          }
           return sendJson(req, res, 200, await getArticleAudio(id), apiCacheHeaders(settings, 600, 3600));
         }
         const detail = await getArticle(id);
-        if (sub === 'download') {
-          requireFeature('single_download');
-          const fmt = String(q.get('format') || 'md').toLowerCase();
-          const baseName = safeName(detail.title || `article_${detail.id}`);
-          if (fmt === 'html') {
-            const html = buildStandaloneHtml([{ kind: 'article', data: detail }], { title: detail.title });
-            return sendCompressed(req, res, 200, html, 'text/html; charset=utf-8', {
-              'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(baseName + '.html')}`,
-            });
-          }
-          if (fmt === 'txt') {
-            return sendCompressed(req, res, 200, buildTxt(detail, detail.contentHtml), 'text/plain; charset=utf-8', {
-              'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(baseName + '.txt')}`,
-            });
-          }
-          return sendCompressed(req, res, 200, buildMarkdown(detail, detail.contentHtml), 'text/markdown; charset=utf-8', {
-            'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(baseName + '.md')}`,
-          });
-        }
         return sendJson(req, res, 200, detail, apiCacheHeaders(settings, 300, 900));
       }
 
-      // --- Community Posts, Comments (Read-Only), Download ---
-      const mPost = p.match(/^\/api\/v1\/post\/([^/]+)(\/(comments|download))?$/);
+      // --- Community Posts & Comments (Read-Only) ---
+      const mPost = p.match(/^\/api\/v1\/post\/([^/]+)(\/(comments))?$/);
       if (mPost) {
         requireFeature('post_detail');
         const pid = decodeURIComponent(mPost[1]);
         const sub = mPost[3];
         if (sub === 'comments') {
           requireFeature('comments_readonly');
-          const pageNum = Number(q.get('page') || 1);
+          const pageNum = clampInt(q.get('page'), 1, 1, 200);
           const data = await getFeedWithCache(`post:cmt:${pid}:${pageNum}`, () =>
             auth.callUpstreamH5('/api/behavior/comment/list', { method: 'POST', body: { paragraphId: Number(pid), pageNum, pageSize: 20 } })
           );
           return sendJson(req, res, 200, data, apiCacheHeaders(settings, 180, 900));
         }
         const post = await getPost(pid);
-        if (sub === 'download') {
-          requireFeature('single_download');
-          const fmt = String(q.get('format') || 'md').toLowerCase();
-          const baseName = safeName(post.conception || `${post.author}_${post.id}`);
-          if (fmt === 'html') {
-            return sendCompressed(req, res, 200, buildStandaloneHtml([{ kind: 'post', data: post }], { title: baseName }), 'text/html; charset=utf-8', {
-              'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(baseName + '.html')}`,
-            });
-          }
-          if (fmt === 'txt') {
-            return sendCompressed(req, res, 200, buildPostTxt(post), 'text/plain; charset=utf-8', {
-              'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(baseName + '.txt')}`,
-            });
-          }
-          return sendCompressed(req, res, 200, buildPostMarkdown(post), 'text/markdown; charset=utf-8', {
-            'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(baseName + '.md')}`,
-          });
-        }
         return sendJson(req, res, 200, post, apiCacheHeaders(settings, 300, 900));
       }
 
-      // --- Exam Topics & Download ---
-      const mTop = p.match(/^\/api\/v1\/topic\/(\d+)(\/download)?$/);
+      // --- Exam Topics ---
+      const mTop = p.match(/^\/api\/v1\/topic\/(\d+)$/);
       if (mTop) {
         requireFeature('topic_detail');
         const topic = await getTopic(mTop[1]);
-        if (mTop[2]) {
-          requireFeature('single_download');
-          const fmt = String(q.get('format') || 'md').toLowerCase();
-          const baseName = safeName(`作文题_${topic.tags || topic.id}`);
-          if (fmt === 'html') {
-            return sendCompressed(req, res, 200, buildStandaloneHtml([{ kind: 'topic', data: topic }], { title: baseName }), 'text/html; charset=utf-8', {
-              'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(baseName + '.html')}`,
-            });
-          }
-          if (fmt === 'txt') {
-            return sendCompressed(req, res, 200, buildTopicTxt(topic), 'text/plain; charset=utf-8', {
-              'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(baseName + '.txt')}`,
-            });
-          }
-          return sendCompressed(req, res, 200, buildTopicMarkdown(topic), 'text/markdown; charset=utf-8', {
-            'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(baseName + '.md')}`,
-          });
-        }
         return sendJson(req, res, 200, topic, apiCacheHeaders(settings, 300, 900));
       }
 
@@ -2591,9 +3405,13 @@ const server = http.createServer(async (req, res) => {
         };
         if (gParam === 'all') {
           const data = await getFeedWithCache('mon:flat:all', async () => {
-            const [g2, g1] = await Promise.all([fetchFlatGrade(2, '高中').catch(() => []), fetchFlatGrade(1, '初中').catch(() => [])]);
+            const [g2, g1, g3] = await Promise.all([
+              fetchFlatGrade(2, '高中').catch(() => []),
+              fetchFlatGrade(1, '初中').catch(() => []),
+              fetchFlatGrade(3, '小学').catch(() => []),
+            ]);
             const seen = new Set();
-            const merged = [...g2, ...g1].filter((m) => {
+            const merged = [...g2, ...g1, ...g3].filter((m) => {
               const k = String(m.id);
               if (seen.has(k)) return false;
               seen.add(k);
@@ -2664,11 +3482,24 @@ const server = http.createServer(async (req, res) => {
           settings.gateMode === 'open'
             ? 'public, max-age=31536000, s-maxage=31536000, immutable'
             : 'private, max-age=31536000, immutable';
+        const mediaCsp = "sandbox; default-src 'none'; img-src 'self' data:; style-src 'none'; script-src 'none'";
         if (req.headers['if-none-match'] === etag) {
-          res.writeHead(304, { etag, 'cache-control': cacheControl, 'access-control-allow-origin': '*', 'referrer-policy': 'no-referrer' });
+          res.writeHead(304, {
+            etag,
+            'cache-control': cacheControl,
+            'content-security-policy': mediaCsp,
+            'access-control-allow-origin': '*',
+            'referrer-policy': 'no-referrer',
+          });
           return res.end();
         }
         let item = mediaHotGet(lruKey);
+        if (!item) {
+          const pending = pendingInlineWrites.get(fname);
+          if (pending) {
+            item = { buffer: pending.buffer, contentType: pending.contentType, etag };
+          }
+        }
         if (!item) {
           const fpath = path.join(INLINE_MEDIA_DIR, fname);
           try {
@@ -2685,6 +3516,7 @@ const server = http.createServer(async (req, res) => {
           'content-length': item.buffer.length,
           etag,
           'cache-control': cacheControl,
+          'content-security-policy': mediaCsp,
           'access-control-allow-origin': '*',
           'referrer-policy': 'no-referrer',
           'x-content-type-options': 'nosniff',
@@ -2705,22 +3537,29 @@ const server = http.createServer(async (req, res) => {
           settings.gateMode === 'open'
             ? 'public, max-age=604800, s-maxage=604800, immutable'
             : 'private, max-age=604800, immutable';
+        const mediaCsp = "sandbox; default-src 'none'; img-src 'self' data:; style-src 'none'; script-src 'none'";
         const binFile = path.join(MEDIA_CACHE_DIR, hash + '.bin');
         if (req.headers['if-none-match'] === etag && fs.existsSync(binFile)) {
           res.writeHead(304, {
             etag,
             'cache-control': cacheControl,
+            'content-security-policy': mediaCsp,
             'access-control-allow-origin': '*',
             'referrer-policy': 'no-referrer',
           });
           return res.end();
         }
         const media = await getCachedMedia(target);
+        const safeMime = resolveSafeRasterMime(media.contentType, media.buffer);
+        if (!safeMime || !/^image\/(?:jpeg|png|webp|gif|avif)$/i.test(safeMime)) {
+          return sendJson(req, res, 415, { error: 'unsupported_media_type', message: '仅允许代理安全图片格式' });
+        }
         res.writeHead(200, {
-          'content-type': media.contentType,
+          'content-type': safeMime,
           'content-length': media.buffer.length,
           etag: media.etag || etag,
           'cache-control': cacheControl,
+          'content-security-policy': mediaCsp,
           'access-control-allow-origin': '*',
           'referrer-policy': 'no-referrer',
           'x-content-type-options': 'nosniff',
@@ -2729,77 +3568,23 @@ const server = http.createServer(async (req, res) => {
         return res.end(media.buffer);
       }
 
-      // --- Async Batch ZIP Download Jobs ---
-      if (p === '/api/v1/download-jobs' && req.method === 'POST') {
-        requireFeature('batch_download');
-        const bRl = security.checkRateLimit(`zip:${ip}`, Number(settings.batchZipPerHour || 10), 60 * 60 * 1000);
-        if (!bRl.ok) {
-          return sendJson(req, res, 429, { error: 'rate_limited', message: '批量打包下载频率超限，请稍后再试' });
+      // --- Stateless Streaming Official Audio Pass-Through (Zero Server Disk / Zero Buffer) ---
+      if (p === '/api/v1/audio-stream' && (req.method === 'GET' || req.method === 'HEAD')) {
+        if (!exp.audio_tts && !exp.single_download && !exp.batch_download) {
+          requireFeature('audio_tts');
         }
-        const b = await readJsonBody(req);
-        const jobId = crypto.randomBytes(8).toString('hex');
-        const job = {
-          id: jobId,
-          scope: b.scope || 'basket',
-          targetId: b.id ? String(b.id) : '',
-          title: b.title ? String(b.title).slice(0, 80) : '',
-          items: Array.isArray(b.items) ? b.items : [],
-          formats: Array.isArray(b.formats) && b.formats.length ? b.formats : ['md', 'html'],
-          includeImages: Boolean(b.includeImages),
-          status: 'queued',
-          total: 0,
-          done: 0,
-          failed: 0,
-          currentTitle: '',
-          filename: '',
-          sizeBytes: 0,
-          zipPath: '',
-          error: '',
-          createdAt: Date.now(),
-        };
-        downloadJobs.set(jobId, job);
-        runDownloadJob(job); // run async
-        store.logAudit({ ip, actor: 'visitor', event: 'download_job_created', path: p, status: 202, detail: `${job.scope}:${job.targetId || job.items.length}` });
-        return sendJson(req, res, 202, { ok: true, jobId, status: job.status });
-      }
-
-      const mJob = p.match(/^\/api\/v1\/download-jobs\/([a-f0-9]+)(\/file)?$/);
-      if (mJob && req.method === 'GET') {
-        requireFeature('batch_download');
-        const job = downloadJobs.get(mJob[1]);
-        if (!job) return sendJson(req, res, 404, { error: 'job_not_found' });
-        if (mJob[2]) {
-          if (job.status !== 'done' || !job.zipPath || !fs.existsSync(job.zipPath)) {
-            return sendJson(req, res, 409, { error: 'job_not_ready', status: job.status });
-          }
-          const stat = fs.statSync(job.zipPath);
-          res.writeHead(200, {
-            'content-type': 'application/zip',
-            'content-length': stat.size,
-            'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(job.filename || 'zhitiao_bundle.zip')}`,
-            'access-control-allow-origin': '*',
-            'referrer-policy': 'no-referrer',
-          });
-          return fs.createReadStream(job.zipPath).pipe(res);
+        const target = normalizeZhitiaoHttps(String(q.get('url') || '').trim());
+        if (!isAllowedAudioUrl(target)) {
+          return sendJson(req, res, 403, { error: 'audio_host_not_allowed', message: '不允许代理该音频域名' });
         }
-        return sendJson(req, res, 200, {
-          id: job.id,
-          status: job.status,
-          total: job.total,
-          done: job.done,
-          failed: job.failed,
-          currentTitle: job.currentTitle,
-          filename: job.filename,
-          sizeBytes: job.sizeBytes,
-          error: job.error,
-        }, { 'cache-control': 'no-store' });
+        return await streamAudioPipe(req, res, target);
       }
 
       // --- Self-Use Only Routes (Physically 403 when disabled in Exposure Surface) ---
       if (p === '/api/v1/self/favorites') {
         requireFeature('owner_cloud_favorites');
-        const pageNum = Number(q.get('page') || 1);
-        const pageSize = Math.min(Number(q.get('size') || 20), 50);
+        const pageNum = clampInt(q.get('page'), 1, 1, 200);
+        const pageSize = clampInt(q.get('size'), 20, 1, 50);
         const data = await getFeedWithCache(`self:fav:${pageNum}:${pageSize}`, () =>
           auth.callUpstreamH5('/api/content/defaultFolder/content', { method: 'GET', params: { pageNum, pageSize } })
         );
@@ -2842,11 +3627,17 @@ const server = http.createServer(async (req, res) => {
     if (safe.status >= 500) {
       console.error('[err]', p, e && e.message);
     }
+    if (res.headersSent) {
+      try { res.destroy(); } catch {}
+      return;
+    }
     try {
       return sendJson(req, res, safe.status, safe.body);
     } catch {
-      res.writeHead(500);
-      res.end();
+      try {
+        res.writeHead(500);
+        res.end();
+      } catch {}
     }
   }
 });
@@ -2854,7 +3645,7 @@ const server = http.createServer(async (req, res) => {
 // Startup background warmer so first visitor over CF Tunnel hits warm SQLite cache in <2ms
 function warmupHotFeeds() {
   const settings = store.getSettings();
-  if (settings.offlineOnly || !client.token) return;
+  if (settings.offlineOnly || (!client.token && !auth.canAutoRefresh())) return;
   const tasks = [
     ['daily', () => auth.callUpstreamH5('/api/content/dailyRecommend/recommend', { method: 'GET', params: {} }), 900],
     ['daily:extracts', () => auth.callUpstreamH5('/api/content/dailyExtracts/list', { method: 'POST', body: {} }), 1800],
@@ -2864,6 +3655,10 @@ function warmupHotFeeds() {
     ['fw:list:skill', () => auth.callUpstreamH5('/api/content/kingkong/skill', { method: 'GET', params: {} }), 3600],
   ];
   (async () => {
+    try {
+      const p = await auth.probe({ autoRefresh: true });
+      if (!p.ok && !client.token) return;
+    } catch {}
     for (const [k, fn, ttl] of tasks) {
       const hit = store.getFeedCache(k, false);
       if (hit.hit) continue;
@@ -2879,7 +3674,13 @@ function openSystemBrowser(targetUrl) {
   try {
     let child;
     if (process.platform === 'win32') {
-      child = execFile('cmd.exe', ['/c', 'start', '', targetUrl], { windowsHide: true });
+      // Pass URL via stdin (never CLI args) to avoid exposing one-time tickets in process listings
+      child = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', '$u=[Console]::In.ReadLine(); if ($u) { Start-Process -FilePath $u }'],
+        { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true }
+      );
+      if (child.stdin) child.stdin.end(String(targetUrl) + '\n');
     } else if (process.platform === 'darwin') {
       child = execFile('open', [targetUrl]);
     } else {
@@ -2889,8 +3690,16 @@ function openSystemBrowser(targetUrl) {
   } catch {}
 }
 
-if (require.main === module) {
-  const autoOpen = process.argv.includes('--open') || process.env.ZT_AUTO_OPEN === '1';
+function startServer() {
+  const explicitNoOpen = process.argv.includes('--no-open') || process.env.ZT_AUTO_OPEN === '0';
+  const autoOpen = !explicitNoOpen && (IS_SEA || process.argv.includes('--open') || process.env.ZT_AUTO_OPEN === '1');
+  const isLauncher = IS_SEA ? !process.argv.includes('--quiet') : process.argv.includes('--launcher');
+  if (isLauncher) {
+    try { process.stdout.write('\x1b]0;纸条阅览器\x07'); } catch {}
+    if (process.env.ZT_LAUNCHER_PRINTED_START !== '1') {
+      console.log('  正在启动...');
+    }
+  }
   // Tune HTTP keep-alive for Cloudflare Tunnel (cloudflared pools persistent connections)
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 66000;
@@ -2901,19 +3710,19 @@ if (require.main === module) {
       const probeReq = http.get(`http://127.0.0.1:${PORT}/api/v1/bootstrap`, { timeout: 2500 }, (resp) => {
         resp.resume();
         if (resp.statusCode === 200) {
-          console.log(`检测到纸条阅览器已在 http://127.0.0.1:${PORT} 运行。`);
+          console.log(`  检测到纸条阅览器已在 http://127.0.0.1:${PORT} 运行。`);
           if (autoOpen) {
-            console.log('正在为你打开浏览器窗口...');
+            console.log('  正在为你打开浏览器窗口...');
             openSystemBrowser(`http://127.0.0.1:${PORT}/`);
           }
           setTimeout(() => process.exit(0), 600);
           return;
         }
-        console.error(`端口 ${PORT} 已被其他程序占用，可通过环境变量 PORT=8788 指定其他端口后重试。`);
+        console.error(`  端口 ${PORT} 已被其他程序占用，可通过环境变量 PORT=8788 指定其他端口后重试。`);
         process.exit(1);
       });
       probeReq.on('error', () => {
-        console.error(`端口 ${PORT} 已被其他程序占用，可通过环境变量 PORT=8788 指定其他端口后重试。`);
+        console.error(`  端口 ${PORT} 已被其他程序占用，可通过环境变量 PORT=8788 指定其他端口后重试。`);
         process.exit(1);
       });
       return;
@@ -2926,25 +3735,48 @@ if (require.main === module) {
     setTimeout(() => warmupHotFeeds(), 2500).unref();
     const v = vault.get();
     const st = store.archiveStats();
-    console.log(`纸条文库网关已启动: http://127.0.0.1:${PORT}`);
-    console.log(`  归档库: ${st.total} 篇 / ${st.terms} 词项 (${Math.round(st.dbBytes / 1024)} KB)`);
-    console.log(`  暴露面预设: ${store.getSettings().exposureProfile} | 门禁: ${store.getSettings().gateMode} | 离线模式: ${store.getSettings().offlineOnly}`);
-    console.log(`  管理后台入口: http://127.0.0.1:${PORT}${v.adminPath} (访问模式: ${v.adminAccessMode})`);
-    if (vault.firstBootInfo) {
+    const firstLoginUrl = vault.firstBootInfo
+      ? `http://127.0.0.1:${PORT}${vault.firstBootInfo.adminPath}${vault.firstBootInfo.bootTicket ? `?ticket=${encodeURIComponent(vault.firstBootInfo.bootTicket)}` : ''}`
+      : '';
+    if (isLauncher) {
+      const dataHint = IS_SEA
+        ? `  数据目录: ${DATA_DIR}，请保证目录与该exe在同一目录下，不要删除！`
+        : `  数据目录: ${DATA_DIR}，请勿删除此目录！`;
       console.log('  ======================================================');
-      console.log('  [首次启动初始凭据] 已写入:', BOOTSTRAP_FILE);
-      console.log('  管理员入口:', vault.firstBootInfo.adminPath);
-      console.log('  管理员密码:', vault.firstBootInfo.adminPassword);
-      console.log('  预设访客口令:', vault.firstBootInfo.visitorPasscode);
+      console.log(`  纸条阅览器前端已启动: http://127.0.0.1:${PORT} （按住ctrl点左键打开）`);
+      console.log('  保持此窗口开启即可持续使用，关闭窗口即停止服务。');
+      console.log(dataHint);
       console.log('  ======================================================');
+      if (vault.firstBootInfo) {
+        console.log(`  [首次启动初始凭据] 已写入: ${BOOTSTRAP_FILE}，后续可查看`);
+        console.log(`  管理员入口: ${firstLoginUrl} （按住ctrl点左键打开，已自动开启，请进行设置后访问前端使用）`);
+        console.log(`  管理员密码: ${vault.firstBootInfo.adminPassword}`);
+        console.log('  ======================================================');
+      }
+    } else {
+      console.log(`纸条文库网关已启动: http://127.0.0.1:${PORT}`);
+      console.log(`  数据目录: ${DATA_DIR}`);
+      console.log(`  归档库: ${st.total} 篇 / ${st.terms} 词项 (${Math.round(st.dbBytes / 1024)} KB)`);
+      console.log(`  暴露面预设: ${store.getSettings().exposureProfile} | 门禁: ${store.getSettings().gateMode} | 离线模式: ${store.getSettings().offlineOnly}`);
+      console.log(`  管理后台入口: http://127.0.0.1:${PORT}${v.adminPath} (访问模式: ${v.adminAccessMode})`);
+      if (vault.firstBootInfo) {
+        console.log('  ======================================================');
+        console.log('  [首次启动初始凭据] 已写入:', BOOTSTRAP_FILE);
+        console.log('  管理员入口:', firstLoginUrl);
+        console.log('  管理员密码:', vault.firstBootInfo.adminPassword);
+        console.log('  预设访客口令:', vault.firstBootInfo.visitorPasscode);
+        console.log('  ======================================================');
+      }
     }
     if (autoOpen) {
-      const openUrl = vault.firstBootInfo || !v.token
-        ? `http://127.0.0.1:${PORT}${v.adminPath}`
-        : `http://127.0.0.1:${PORT}/`;
+      const openUrl = firstLoginUrl || (!v.token ? `http://127.0.0.1:${PORT}${v.adminPath}` : `http://127.0.0.1:${PORT}/`);
       setTimeout(() => openSystemBrowser(openUrl), 400).unref();
     }
   });
+}
+
+if (require.main === module || IS_SEA) {
+  startServer();
 }
 
 function gracefulExit(sig) {
@@ -2956,4 +3788,4 @@ function gracefulExit(sig) {
 process.on('SIGINT', () => gracefulExit('SIGINT'));
 process.on('SIGTERM', () => gracefulExit('SIGTERM'));
 
-module.exports = { server, vault, store, auth, security, crawler };
+module.exports = { server, vault, store, auth, security, crawler, startServer };

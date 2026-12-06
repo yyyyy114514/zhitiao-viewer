@@ -31,6 +31,8 @@ export interface BootstrapConfig {
   siteSubtitle: string;
   exposure: ExposureMap;
   archiveTotal?: number;
+  accountConfigured?: boolean;
+  localAdminEntry?: string;
 }
 
 export interface ReaderTarget {
@@ -125,6 +127,7 @@ export interface HistoryItem {
 }
 
 export type PaperTheme = 'light' | 'parchment' | 'dark';
+export type BasketFormat = 'pdf' | 'mp3' | 'md' | 'html' | 'txt';
 
 export type CloudFontId =
   | 'system'
@@ -146,7 +149,14 @@ export interface ReaderPrefs {
   grade: 'all' | '1' | '2' | '3';
   feedWidth?: number; // desktop landscape feed column width px (300-820)
   splitCollapsed?: boolean; // collapse right split reader workbench into wide single-column browsing
-  navCollapsed?: boolean; // collapse left navigation rail into compact icon mode
+  navCollapsed?: boolean; // collapse left navigation rail
+  navAutoHide?: boolean; // auto-hide left sidebar when idle, reveal on left screen edge hover
+  navAutoHideSec?: number; // auto-hide delay in seconds after mouse leaves sidebar (default 1.5)
+  basketPeekSec?: number; // floating download-basket ball peek duration in seconds (default 1.5)
+  basketBallSide?: 'left' | 'right'; // docked edge of the floating download-basket ball
+  basketBallYRatio?: number; // vertical anchor ratio (0.08 - 0.88) of the floating ball
+  basketBallHidden?: boolean; // hide floating download-basket ball when user prefers a cleaner canvas
+  basketFormats?: BasketFormat[]; // selected formats for download basket ZIP bundling
   mediaProxy?: boolean; // force Zhitiao CDN images through /api/v1/media-proxy (CF Tunnel fallback)
   fontFamily?: CloudFontId; // client-cached full cloud reading font
   showNotes?: boolean; // toggle essay "注" inline badges & highlights on web
@@ -163,6 +173,8 @@ export interface AudioTrack {
 
 export interface DownloadJobStatus {
   id: string;
+  dlToken?: string;
+  output?: 'zip' | 'pdf';
   status: 'queued' | 'running' | 'done' | 'error';
   total: number;
   done: number;
@@ -171,4 +183,107 @@ export interface DownloadJobStatus {
   filename?: string;
   sizeBytes?: number;
   error?: string;
+}
+
+export type AdvancedSearchSource = 'hybrid' | 'online' | 'local';
+export type AdvancedSearchKind = 'article' | 'quote' | 'fanwen' | 'topic' | 'post';
+export type AdvancedSearchField = 'title' | 'subtitle' | 'content' | 'author' | 'category' | 'id';
+export type AdvancedSearchSort =
+  | 'relevance'
+  | 'newest'
+  | 'oldest'
+  | 'hot_desc'
+  | 'words_desc'
+  | 'words_asc'
+  | 'archived_desc';
+
+export interface AdvancedSearchParams {
+  q?: string;
+  logic?: 'and' | 'or';
+  mustWords?: string;
+  anyWords?: string;
+  exactPhrase?: string;
+  excludeWords?: string;
+  regex?: string;
+  fields?: AdvancedSearchField[];
+  source?: AdvancedSearchSource;
+  kinds?: AdvancedSearchKind[];
+  grades?: Array<'1' | '2' | '3'>;
+  strictGrade?: boolean;
+  categories?: string[];
+  genres?: string[];
+  author?: string;
+  examYear?: string;
+  region?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  minWords?: number | '';
+  maxWords?: number | '';
+  minHot?: number | '';
+  hasCover?: boolean;
+  hasImages?: boolean;
+  hasNotes?: boolean;
+  hasAudio?: boolean;
+  archivedOnly?: boolean;
+  quotePipeOnly?: boolean;
+  sort?: AdvancedSearchSort;
+  page?: number;
+  size?: number;
+}
+
+export interface AdvancedSearchHit {
+  uid: string;
+  kind: ContentKind;
+  subKind: AdvancedSearchKind;
+  id: string;
+  title: string;
+  subtitle: string;
+  author: string;
+  coverPic: string;
+  categories: string[];
+  grades: string;
+  snippet: string;
+  wordCount: number;
+  dateTs: number;
+  archivedAt: number;
+  isArchived: boolean;
+  hasCover: boolean;
+  hasImages: boolean;
+  hasNotes: boolean;
+  hasAudio: boolean;
+  isQuote: boolean;
+  isModelEssay: boolean;
+  hotScore: number;
+  praiseCount: number;
+  collectCount: number;
+  exampleNum: number;
+  score: number;
+}
+
+export interface AdvancedSearchResponse {
+  ok: boolean;
+  total: number;
+  page: number;
+  size: number;
+  hasMore: boolean;
+  sourceUsed: AdvancedSearchSource;
+  seedWord: string;
+  took: number;
+  list: AdvancedSearchHit[];
+}
+
+export interface SearchFacetsResponse {
+  ok: boolean;
+  totalDocs: number;
+  byKind: Record<AdvancedSearchKind, number>;
+  topCategories: Array<{ name: string; count: number }>;
+  topAuthors: Array<{ name: string; count: number }>;
+  years: string[];
+}
+
+export interface SavedSearchPreset {
+  id: string;
+  name: string;
+  params: AdvancedSearchParams;
+  createdAt: number;
 }

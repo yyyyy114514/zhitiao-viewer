@@ -7,7 +7,27 @@ const fs = require('fs');
 const path = require('path');
 const { ANDROID_DEVICE_PRESETS, pickDevicePreset, encodeUserId } = require('./zt');
 
-const ROOT = path.join(__dirname, '..');
+function isSeaRuntime() {
+  try {
+    return Boolean(require('node:sea').isSea());
+  } catch {
+    return false;
+  }
+}
+
+function resolveAppRoot() {
+  if (!isSeaRuntime()) return path.join(__dirname, '..');
+  const envExeDir = process.env.ZT_EXE_DIR ? path.resolve(process.env.ZT_EXE_DIR) : '';
+  const exeDir = envExeDir && fs.existsSync(envExeDir) ? envExeDir : path.dirname(process.execPath);
+  // Seamless in-place upgrade if user drops single-file .exe into an existing v1.0.0 folder with api/data/
+  if (!fs.existsSync(path.join(exeDir, 'data')) && fs.existsSync(path.join(exeDir, 'api', 'data'))) {
+    return path.join(exeDir, 'api');
+  }
+  return exeDir;
+}
+
+const APP_ROOT = resolveAppRoot();
+const ROOT = APP_ROOT;
 const DATA_DIR = path.join(ROOT, 'data');
 const MASTER_KEY_FILE = path.join(DATA_DIR, 'master.key');
 const VAULT_FILE = path.join(DATA_DIR, 'secrets.enc.json');
@@ -74,18 +94,41 @@ function decryptObj(envelope, key) {
   return JSON.parse(dec.toString('utf8'));
 }
 
+const MAX_PASSWORD_BYTES = 256;
+const SCRYPT_OPTS = { N: 16384, r: 8, p: 1 };
+
 function hashPassword(password, saltHex) {
+  const pwdBuf = Buffer.from(String(password || ''), 'utf8');
+  if (!pwdBuf.length || pwdBuf.length > MAX_PASSWORD_BYTES) {
+    throw new Error('invalid_password_length');
+  }
   const salt = saltHex || crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(String(password), salt, 64).toString('hex');
+  const derived = crypto.scryptSync(pwdBuf, salt, 64, SCRYPT_OPTS).toString('hex');
   return { salt, hash: derived };
 }
 
 function verifyPassword(password, salt, expectedHash) {
   if (!password || !salt || !expectedHash) return false;
-  const derived = crypto.scryptSync(String(password), salt, 64);
+  const pwdBuf = Buffer.from(String(password), 'utf8');
+  if (!pwdBuf.length || pwdBuf.length > MAX_PASSWORD_BYTES) return false;
+  const derived = crypto.scryptSync(pwdBuf, salt, 64, SCRYPT_OPTS);
   const expected = Buffer.from(expectedHash, 'hex');
   if (derived.length !== expected.length) return false;
   return crypto.timingSafeEqual(derived, expected);
+}
+
+function verifyPasswordAsync(password, salt, expectedHash) {
+  return new Promise((resolve) => {
+    if (!password || !salt || !expectedHash) return resolve(false);
+    const pwdBuf = Buffer.from(String(password), 'utf8');
+    if (!pwdBuf.length || pwdBuf.length > MAX_PASSWORD_BYTES) return resolve(false);
+    crypto.scrypt(pwdBuf, salt, 64, SCRYPT_OPTS, (err, derived) => {
+      if (err || !derived) return resolve(false);
+      const expected = Buffer.from(expectedHash, 'hex');
+      if (derived.length !== expected.length) return resolve(false);
+      resolve(crypto.timingSafeEqual(derived, expected));
+    });
+  });
 }
 
 function randomAlphaNum(len) {
@@ -265,6 +308,7 @@ class Vault {
         adminPath: data.adminPath,
         adminPassword: initialPassword,
         visitorPasscode: data.visitorPasscode,
+        bootTicket: crypto.randomBytes(18).toString('base64url'),
       };
     }
 
@@ -273,14 +317,16 @@ class Vault {
       this.save();
     }
 
-    // Write bootstrap hint on first boot / reset
+    // Write initial bootstrap credentials file on first boot / reset (auto-deleted when admin changes password)
     if (this.firstBootInfo) {
+      const loginUrl = `http://127.0.0.1:${data.port}${this.firstBootInfo.adminPath}`;
       const lines = [
+        `ADMIN_LOGIN_URL=${loginUrl}`,
         `ADMIN_PATH=${this.firstBootInfo.adminPath}`,
         `ADMIN_PASSWORD=${this.firstBootInfo.adminPassword}`,
         `VISITOR_PASSCODE=${this.firstBootInfo.visitorPasscode}`,
         `CREATED_AT=${new Date().toISOString()}`,
-        `# Tip: You can change the admin path/password inside the Admin Console and delete this file afterwards.`,
+        `# Tip: This file is automatically removed once you update the admin password in the Admin Console.`,
       ];
       fs.writeFileSync(BOOTSTRAP_FILE, lines.join('\n') + '\n', { mode: 0o600 });
     }
@@ -333,6 +379,30 @@ class Vault {
     return verifyPassword(password, this.state.adminPasswordSalt, this.state.adminPasswordHash);
   }
 
+  verifyAdminPasswordAsync(password) {
+    return verifyPasswordAsync(password, this.state.adminPasswordSalt, this.state.adminPasswordHash);
+  }
+
+  consumeBootTicket(ticket) {
+    const expected = this.firstBootInfo && this.firstBootInfo.bootTicket;
+    if (!expected || !ticket || typeof ticket !== 'string') return false;
+    const a = Buffer.from(ticket, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+    this.firstBootInfo.bootTicket = '';
+    return true;
+  }
+
+  rotateAdminSessionSecret() {
+    this.state.adminSessionSecret = crypto.randomBytes(32).toString('hex');
+    this.save();
+  }
+
+  rotateVisitorGateSecret() {
+    this.state.visitorGateSecret = crypto.randomBytes(32).toString('hex');
+    this.save();
+  }
+
   setAdminPassword(newPassword) {
     const { salt, hash } = hashPassword(newPassword);
     this.state.adminPasswordSalt = salt;
@@ -340,6 +410,10 @@ class Vault {
     // Rotate session secret so existing sessions are invalidated on password change
     this.state.adminSessionSecret = crypto.randomBytes(32).toString('hex');
     this.save();
+    this.firstBootInfo = null;
+    try {
+      if (fs.existsSync(BOOTSTRAP_FILE)) fs.unlinkSync(BOOTSTRAP_FILE);
+    } catch {}
   }
 
   setAdminPath(newPath) {
@@ -366,7 +440,9 @@ class Vault {
 
   verifyToken(token, scope = 'admin') {
     if (!token || typeof token !== 'string' || !token.includes('.')) return null;
-    const [b64, sig] = token.split('.');
+    const parts = token.split('.');
+    if (parts.length !== 2) return null;
+    const [b64, sig] = parts;
     if (!b64 || !sig) return null;
     const secret = scope === 'admin' ? this.state.adminSessionSecret : this.state.visitorGateSecret;
     const expect = crypto.createHmac('sha256', secret).update(b64).digest('base64url');
@@ -386,12 +462,15 @@ class Vault {
 
 module.exports = {
   Vault,
+  APP_ROOT,
   DATA_DIR,
   VAULT_FILE,
   BOOTSTRAP_FILE,
   DEFAULT_DEVICE_PROFILE,
+  isSeaRuntime,
   normalizeAdminPath,
   hashPassword,
   verifyPassword,
+  verifyPasswordAsync,
   randomAlphaNum,
 };

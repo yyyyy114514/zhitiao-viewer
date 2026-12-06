@@ -5,7 +5,7 @@
 const { decodeUserId, encodeUserId } = require('./zt');
 
 function pick(data) {
-  const d = data && data.data !== undefined ? data.data : data || {};
+  const d = data && data.data && typeof data.data === 'object' ? data.data : data && typeof data === 'object' ? data : {};
   const token = d.token || d.zwztToken || d.accessToken || d.access_token || '';
   const enc = d.encryptUserId || d.encryptuserid || d.zwztCode || d.code || '';
   const uid = d.id || d.userId || '';
@@ -14,6 +14,40 @@ function pick(data) {
 
 function createAuth({ client, nativeClient, vault }) {
   let _refreshing = null;
+  let _lastRefreshOkAt = 0;
+  let _lastRefreshFailAt = 0;
+
+  function canAutoRefresh() {
+    const v = vault.get();
+    return Boolean(v.mobile && v.password);
+  }
+
+  function isAuthExpiredH5(r) {
+    if (!r) return false;
+    const upCode = Number((r.data && r.data.status) || r.status || 0);
+    const msg = String((r.data && (r.data.msg || r.data.message)) || r.error || '');
+    if (upCode === 401 || upCode === 403) return true;
+    if (/未登录|重新登录|请先登录|登录.*(过期|失效|超时)|token.*(invalid|expired|失效|过期|错误)|unauthorized|sign_mismatch|decrypt_failed/i.test(msg)) {
+      return true;
+    }
+    if (upCode === 400 && msg.trim() === '' && canAutoRefresh() && Date.now() - _lastRefreshOkAt > 60_000) {
+      return true;
+    }
+    return false;
+  }
+
+  function isAuthExpiredNative(r) {
+    if (!r || r.ok) return false;
+    const code = Number(r.code || 0);
+    const httpSt = Number(r.httpStatus || 0);
+    const msg = String(r.msg || r.error || '');
+    if (code === 401 || code === 403 || httpSt === 401 || httpSt === 403 || r.error === 'no_credentials') return true;
+    if (/未登录|重新登录|请先登录|登录.*(过期|失效|超时)|token|unauthorized/i.test(msg)) return true;
+    if (code === 400 && !msg.trim() && canAutoRefresh() && Date.now() - _lastRefreshOkAt > 60_000) {
+      return true;
+    }
+    return false;
+  }
 
   function syncClients() {
     const v = vault.get();
@@ -60,17 +94,26 @@ function createAuth({ client, nativeClient, vault }) {
     };
   }
 
-  async function probe() {
+  async function probe({ autoRefresh = false } = {}) {
     try {
-      const r = await client.request('/api/user/web/getUserInfo', { params: {} });
-      const st = Number(r.data && r.data.status);
-      const ok = !r.error && (!Number.isFinite(st) || st < 400);
+      let r = await client.request('/api/user/web/getUserInfo', { params: {} });
+      let st = Number(r.data && r.data.status);
+      let ok = !r.error && r.status >= 200 && r.status < 400 && (!Number.isFinite(st) || st < 400);
+      if (!ok && autoRefresh && isAuthExpiredH5(r) && canAutoRefresh()) {
+        const rr = await refresh();
+        if (rr.ok) {
+          r = await client.request('/api/user/web/getUserInfo', { params: {} });
+          st = Number(r.data && r.data.status);
+          ok = !r.error && r.status >= 200 && r.status < 400 && (!Number.isFinite(st) || st < 400);
+        }
+      }
       const d = (r.data && r.data.data) || r.data || {};
       return {
         ok,
-        uid: d.id || d.userId || client.userIdPlain || '',
-        nickname: d.showName || d.nickName || d.nickname || '',
+        uid: ok ? (d.id || d.userId || client.userIdPlain || '') : '',
+        nickname: ok ? (d.showName || d.nickName || d.nickname || '') : '',
         status: st || r.status,
+        msg: !ok ? String((r.data && r.data.msg) || r.error || '') : '',
       };
     } catch (e) {
       return { ok: false, error: e.message };
@@ -87,7 +130,7 @@ function createAuth({ client, nativeClient, vault }) {
       try {
         const r = await client.request(p, { method: m, body });
         const st = Number(r.data && r.data.status);
-        if (!r.error && (!Number.isFinite(st) || st < 400)) {
+        if (!r.error && r.status >= 200 && r.status < 400 && r.data && (!Number.isFinite(st) || st < 400)) {
           vault.update({ mobile, loginMode: 'sms' });
           return { ok: true, via: p };
         }
@@ -110,13 +153,15 @@ function createAuth({ client, nativeClient, vault }) {
       try {
         const r = await client.request(p, { method: m, body });
         const st = Number(r.data && r.data.status);
-        if (!r.error && (!Number.isFinite(st) || st < 400)) {
+        if (!r.error && r.status >= 200 && r.status < 400 && r.data && (!Number.isFinite(st) || st < 400)) {
           const got = pick(r.data);
           if (!got.token) {
             errs.push({ path: p, error: 'login_ok_but_no_token' });
             continue;
           }
-          persistLogin(got.token, got.encryptUserId, { mobile, loginMode: 'sms', lastError: '' });
+          const cur = vault.get();
+          const keepPwdMode = Boolean((mobile || cur.mobile) && cur.password);
+          persistLogin(got.token, got.encryptUserId, { mobile, loginMode: keepPwdMode ? 'password' : 'sms', lastError: '' });
           return { ok: true, via: p, tokenSaved: true };
         }
         errs.push({ path: p, status: st || r.status, msg: (r.data && r.data.msg) || r.error });
@@ -132,7 +177,7 @@ function createAuth({ client, nativeClient, vault }) {
     try {
       const r = await client.request('/api/user/login', { method: 'POST', body: { mobile, password } });
       const st = Number(r.data && r.data.status);
-      if (!r.error && (!Number.isFinite(st) || st < 400)) {
+      if (!r.error && r.status >= 200 && r.status < 400 && (!Number.isFinite(st) || st < 400)) {
         const got = pick(r.data);
         if (!got.token) return { ok: false, error: 'login_ok_but_no_token' };
         persistLogin(got.token, got.encryptUserId, { mobile, password, loginMode: 'password', lastError: '' });
@@ -147,7 +192,12 @@ function createAuth({ client, nativeClient, vault }) {
   function setManualToken(token, encryptUserIdOrUid) {
     const cleanUid = String(encryptUserIdOrUid || '').trim();
     const enc = /^\d+$/.test(cleanUid) ? encodeUserId(cleanUid) : cleanUid;
-    persistLogin(String(token || '').trim(), enc || vault.get().encryptUserId, { loginMode: 'token-only', lastError: '' });
+    const cur = vault.get();
+    const keepPwdMode = Boolean(cur.mobile && cur.password);
+    persistLogin(String(token || '').trim(), enc || cur.encryptUserId, {
+      loginMode: keepPwdMode ? 'password' : 'token-only',
+      lastError: '',
+    });
     return { ok: true };
   }
 
@@ -214,7 +264,7 @@ function createAuth({ client, nativeClient, vault }) {
       try {
         const r = await client.request(p, { method: m, body });
         const st = Number(r.data && r.data.status);
-        if (!r.error && (!Number.isFinite(st) || st < 400)) {
+        if (!r.error && r.status >= 200 && r.status < 400 && r.data && (!Number.isFinite(st) || st < 400)) {
           saveProfile({ mobile: cleanMobile, password: cleanPwd });
           return { ok: true, via: p };
         }
@@ -226,13 +276,25 @@ function createAuth({ client, nativeClient, vault }) {
     return { ok: false, message: (errs[0] && errs[0].msg) || '重置密码失败', tries: errs };
   }
 
-  async function refresh() {
+  async function refresh({ force = false } = {}) {
     if (_refreshing) return _refreshing;
+    if (!force && _lastRefreshFailAt && Date.now() - _lastRefreshFailAt < 30_000) {
+      return { ok: false, throttled: true, hint: 'auto_refresh_cooldown' };
+    }
     _refreshing = (async () => {
       const v = vault.get();
-      if (v.loginMode === 'password' && v.mobile && v.password) {
+      if (v.mobile && v.password) {
         const r = await passwordLogin(v.mobile, v.password);
-        if (r.ok) return { ok: true, via: 'password' };
+        if (r.ok) {
+          _lastRefreshOkAt = Date.now();
+          _lastRefreshFailAt = 0;
+          console.log('[auth] Token 自动续期成功');
+          return { ok: true, via: 'password' };
+        }
+        _lastRefreshFailAt = Date.now();
+        const reason = String(r.msg || r.error || 'auto_refresh_failed').slice(0, 240);
+        vault.update({ lastError: reason });
+        console.warn('[auth] Token 自动续期失败:', reason);
         return { ok: false, via: 'password', detail: r };
       }
       return { ok: false, need: 'sms_code', hint: '未保存账密，请在管理后台通过短信或手动 Token 续登' };
@@ -242,17 +304,37 @@ function createAuth({ client, nativeClient, vault }) {
     return _refreshing;
   }
 
-  // Unified H5 caller with automatic 401 refresh + single retry
+  function logout() {
+    vault.update({
+      token: '',
+      encryptUserId: '',
+      mobile: '',
+      password: '',
+      loginMode: 'token-only',
+      lastError: '',
+    });
+    syncClients();
+    return { ok: true, state: state() };
+  }
+
+  // Unified H5 caller with automatic expired-token refresh (401/403/400 "用户未登录") + single retry
   async function callUpstreamH5(apiPath, { method = 'GET', params = null, body = null, refererPath = '', priority = false, retries = null } = {}) {
     const exec = () => client.request(apiPath, { method, params, body, refererPath, priority, retries });
-    let r = await exec();
-    const upCode = Number((r.data && r.data.status) || r.status);
-    if (upCode === 401) {
-      const rr = await refresh();
-      if (rr.ok) r = await exec();
+    if (!client.token && canAutoRefresh()) {
+      await refresh();
     }
-    if (r.error) {
-      const err = new Error(r.error);
+    const tokBefore = client.token;
+    let r = await exec();
+    if (isAuthExpiredH5(r) && canAutoRefresh()) {
+      if (client.token && client.token !== tokBefore) {
+        r = await exec();
+      } else {
+        const rr = await refresh();
+        if (rr.ok) r = await exec();
+      }
+    }
+    if (r.error || !r.data || r.raw !== undefined) {
+      const err = new Error(r.error || 'upstream_non_json_response');
       err.code = 502;
       throw err;
     }
@@ -265,17 +347,25 @@ function createAuth({ client, nativeClient, vault }) {
     return r.data && r.data.data !== undefined ? r.data.data : r.data;
   }
 
-  // Unified Native caller with automatic 401 refresh + single retry
+  // Unified Native caller with automatic expired-token refresh (401/403/400) + single retry
   async function callUpstreamNative(apiPath, opts = {}) {
     if (!nativeClient) {
       const err = new Error('no_credentials');
       err.code = 503;
       throw err;
     }
+    if ((!nativeClient.token || !nativeClient.userid) && canAutoRefresh()) {
+      await refresh();
+    }
+    const tokBefore = nativeClient.token;
     let r = await nativeClient.request(apiPath, opts);
-    if (Number(r.code) === 401 || r.httpStatus === 401) {
-      const rr = await refresh();
-      if (rr.ok) r = await nativeClient.request(apiPath, opts);
+    if (isAuthExpiredNative(r) && canAutoRefresh()) {
+      if (nativeClient.token && nativeClient.token !== tokBefore) {
+        r = await nativeClient.request(apiPath, opts);
+      } else {
+        const rr = await refresh();
+        if (rr.ok) r = await nativeClient.request(apiPath, opts);
+      }
     }
     if (!r.ok) {
       const err = new Error(r.error || r.msg || 'native_failed');
@@ -294,7 +384,9 @@ function createAuth({ client, nativeClient, vault }) {
     setManualToken,
     saveProfile,
     refresh,
+    logout,
     state,
+    canAutoRefresh,
     persistLogin,
     callUpstreamH5,
     callUpstreamNative,

@@ -1,9 +1,7 @@
 {
   "port": 8787,
-  "token": "<在这里填 zwzt_token，形如 eyJ0eXAiOiJKV1Qi...>",
-  "encryptUserId": "<在这里填 encryptuserid，形如 MTIzNDU2Nzg=>",
   "version": "6.4.9",
   "specialVersion": "0x26040940",
   "base": "https://zwzt-h5.zuowenzhitiao.com",
-  "cacheTtl": 600
+  "note": "仅存放非敏感启动参数；账号凭据请在管理后台配置（自动加密保存于 api/data/secrets.enc.json），列表缓存时长 cacheTtlSec 与清理策略请在管理后台「归档与缓存」设置。"
 }

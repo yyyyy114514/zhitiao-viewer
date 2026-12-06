@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Shield,
   Sliders,
@@ -14,6 +14,7 @@ import {
   Pause,
   Trash2,
   Plus,
+  Copy,
   CheckCircle2,
   AlertTriangle,
   WifiOff,
@@ -25,14 +26,31 @@ import {
   HardDrive,
   Loader2,
   Image as ImageIcon,
+  HelpCircle,
 } from 'lucide-react';
-import { adminApi, getAdminToken, setAdminToken } from '../lib/api';
+import { adminApi, isAdminAuthedHint, setAdminToken } from '../lib/api';
+import { AdminTutorialModal } from '../components/admin/AdminTutorialModal';
 
 function fmtBytes(n?: number): string {
   const v = Number(n || 0);
   if (v < 1024) return `${v} B`;
   if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
   return `${(v / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function fmtInviteExpiry(expiresAt?: number): { label: string; expired: boolean } {
+  const ts = Number(expiresAt || 0);
+  if (!ts || ts <= 0) return { label: '永久有效', expired: false };
+  const diffMs = ts - Date.now();
+  if (diffMs <= 0) return { label: '已过期', expired: true };
+  const totalMin = Math.ceil(diffMs / 60000);
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  const d = new Date(ts);
+  const pad = (x: number) => String(x).padStart(2, '0');
+  const until = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const remain = h >= 24 ? `${Math.floor(h / 24)}天${h % 24}小时` : h > 0 ? `${h}小时${m > 0 ? `${m}分` : ''}` : `${m}分钟`;
+  return { label: `剩余 ${remain}（至 ${until}）`, expired: false };
 }
 
 type AdminTab = 'overview' | 'exposure' | 'gate' | 'account' | 'archive' | 'security' | 'logs';
@@ -59,10 +77,21 @@ const EXPOSURE_LABELS: Array<[string, string, string]> = [
 ];
 
 export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
-  const [authed, setAuthed] = useState(Boolean(getAdminToken()));
+  const [authed, setAuthed] = useState<boolean>(() => isAdminAuthedHint());
   const [password, setPassword] = useState('');
   const [loginErr, setLoginErr] = useState('');
-  const [tab, setTab] = useState<AdminTab>('overview');
+  const initialUrlTab = (() => {
+    try {
+      const t = new URLSearchParams(window.location.search).get('tab');
+      if (t && ['overview', 'exposure', 'gate', 'account', 'archive', 'security', 'logs'].includes(t)) {
+        return t as AdminTab;
+      }
+    } catch {}
+    return null;
+  })();
+  const [tab, setTab] = useState<AdminTab>(() => initialUrlTab || 'overview');
+  const autoTabDoneRef = useRef(Boolean(initialUrlTab));
+  const [guideOpen, setGuideOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [msg, setMsg] = useState('');
 
@@ -78,8 +107,8 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
   const [invites, setInvites] = useState<any[]>([]);
   const [invCode, setInvCode] = useState('');
   const [invNote, setInvNote] = useState('');
-  const [invMax, setInvMax] = useState('20');
-  const [invDays, setInvDays] = useState('30');
+  const [invMax, setInvMax] = useState('5');
+  const [invHours, setInvHours] = useState('24');
 
   // Account auth (Separated into Direct Account Profile vs SMS Login/Reset)
   const [probeRes, setProbeRes] = useState<any>(null);
@@ -168,6 +197,10 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
         setDevChannel(dp.channel || 'xiaomi');
         setDevSpecialVer(ov.ztAccount.specialVersion || dp.specialVersion || '0x26040940');
         if (dp.imei) setDevImei(dp.imei);
+        if (!autoTabDoneRef.current) {
+          autoTabDoneRef.current = true;
+          if (!ov.ztAccount.hasToken) setTab('account');
+        }
       }
       if (ov.settings) {
         setAutoCleanup(Boolean(ov.settings.autoCleanupEnabled ?? true));
@@ -188,7 +221,18 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
   };
 
   useEffect(() => {
-    if (authed) loadAll();
+    // Unconditionally strip any sensitive query parameters from address bar immediately
+    try {
+      const u = new URL(window.location.href);
+      if (u.searchParams.has('pwd') || u.searchParams.has('ticket')) {
+        u.searchParams.delete('pwd');
+        u.searchParams.delete('ticket');
+        window.history.replaceState(null, '', u.pathname + u.search + u.hash);
+      }
+    } catch {}
+    if (authed) {
+      loadAll();
+    }
   }, [authed]);
 
   useEffect(() => {
@@ -211,8 +255,7 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
     e.preventDefault();
     setLoginErr('');
     try {
-      const r = await adminApi.login(password);
-      if (r.token) setAdminToken(r.token);
+      await adminApi.login(password);
       setPassword('');
       setAuthed(true);
     } catch (e: any) {
@@ -220,19 +263,21 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
     }
   };
 
-  const saveSettings = async (patch: any, notice = '设置已保存') => {
+  const saveSettings = async (patch: any, notice = '设置已保存'): Promise<boolean> => {
     try {
       const r = await adminApi.updateSettings(patch);
       setSettings(r.settings);
       if (r.adminPath && r.adminPath !== adminBase) {
         flash(`后台路径已更新为 ${r.adminPath}，即将跳转...`);
         setTimeout(() => { window.location.href = r.adminPath; }, 1200);
-        return;
+        return true;
       }
       flash(notice);
-      loadAll();
+      if (!patch.newAdminPassword) loadAll();
+      return true;
     } catch (e: any) {
       flash('保存失败：' + (e?.message || ''));
+      return false;
     }
   };
 
@@ -256,6 +301,8 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
       }
       if (cur.status === 'done') {
         flash(`全库归档打包完成（${cur.total} 篇，${fmtBytes(cur.sizeBytes)}），可点击下载 ZIP`);
+      } else if (cur.status === 'running' || cur.status === 'queued') {
+        flash('归档导出仍在后台执行，请稍后刷新查看或重试');
       } else {
         flash('导出失败：' + (cur.error || '未知错误'));
       }
@@ -268,9 +315,7 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
 
   const downloadExportZip = async (jobId: string, filename?: string) => {
     try {
-      const tk = getAdminToken();
       const res = await fetch(`/api/admin/archive/export/${encodeURIComponent(jobId)}/file`, {
-        headers: tk ? { 'X-Admin-Token': tk } : {},
         credentials: 'same-origin',
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -293,11 +338,11 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
       <div className="min-h-screen bg-[#151518] text-white flex items-center justify-center p-5">
         <div className="w-full max-w-sm bg-[#1E1E24] border border-white/10 rounded-3xl p-7 shadow-2xl">
           <div className="flex items-center gap-3 mb-6">
-            <div className="w-11 h-11 rounded-2xl bg-[#C3241E] flex items-center justify-center">
+            <div className="w-11 h-11 rounded-2xl bg-[#C3241E] flex items-center justify-center shrink-0">
               <Shield className="w-5 h-5" />
             </div>
-            <div>
-              <h1 className="font-serif-zt font-bold text-lg">纸条网关 · 管理控制台</h1>
+            <div className="min-w-0">
+              <h1 className="font-serif-zt font-bold text-lg truncate">纸条网关 · 管理控制台</h1>
               <p className="text-xs text-white/50">仅授权管理员可访问</p>
             </div>
           </div>
@@ -342,6 +387,18 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
           <a href="/" className="text-[11px] text-[#D3AF66] hover:underline">返回前端</a>
         </div>
 
+        {/* Prominent "如何使用？" Guide CTA in Sidebar */}
+        <div className="px-3 pt-3 pb-1">
+          <button
+            type="button"
+            onClick={() => setGuideOpen(true)}
+            className="w-full py-2.5 px-3.5 rounded-xl bg-gradient-to-r from-[#D3AF66] via-[#E5C880] to-[#D3AF66] hover:brightness-105 text-[#1A1815] text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-[0_6px_18px_rgba(211,175,102,0.3)] cursor-pointer transition"
+          >
+            <HelpCircle className="w-4 h-4 shrink-0" />
+            <span>如何使用？（新手必看）</span>
+          </button>
+        </div>
+
         <nav className="p-2 flex md:flex-col gap-1 overflow-x-auto no-scrollbar">
           {([
             ['overview', '运行总览', Activity],
@@ -370,6 +427,7 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
             onClick={async () => {
               await adminApi.logout().catch(() => {});
               setAdminToken('');
+              setGuideOpen(false);
               setAuthed(false);
             }}
             className="w-full py-2 px-3 rounded-xl text-xs text-white/60 hover:text-white hover:bg-white/10 flex items-center gap-2 cursor-pointer"
@@ -381,9 +439,26 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
 
       {/* Main Content */}
       <main className="flex-1 p-4 md:p-7 max-w-5xl w-full mx-auto space-y-5 overflow-y-auto">
+        {/* Top Persistent Quick Help Banner */}
+        <div className="flex items-center justify-between gap-2 flex-wrap bg-white rounded-2xl px-4 py-2.5 border border-[#EBE8E0] shadow-2xs">
+          <span className="text-xs text-[#6E6B64]">首次部署或账号配置遇到疑问？查看 3 步快速配置说明</span>
+          <button
+            type="button"
+            onClick={() => setGuideOpen(true)}
+            className="px-3.5 py-1.5 rounded-full bg-[#C3241E] hover:bg-[#A81D18] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs cursor-pointer transition whitespace-nowrap"
+          >
+            <HelpCircle className="w-3.5 h-3.5" />
+            <span>如何使用？</span>
+          </button>
+        </div>
         {msg && (
           <div className="px-4 py-2.5 rounded-xl bg-[#1F1E1B] text-white text-xs flex items-center gap-2 shadow-md">
-            <CheckCircle2 className="w-4 h-4 text-emerald-400" /> {msg}
+            {/(失败|错误|异常|unavailable)/i.test(msg) ? (
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            )}
+            <span>{msg}</span>
           </div>
         )}
 
@@ -450,8 +525,8 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
                   <p className="font-bold mt-0.5">{fmtBytes(overview.storage?.mediaCacheBytes)} <span className="font-normal text-[11px] text-[#8C887E]">({overview.storage?.mediaCacheFiles || 0} 项)</span></p>
                 </div>
                 <div className="p-3 rounded-xl bg-[#FAF9F6] border border-[#EBE8E0]">
-                  <p className="text-[#8C887E]">临时打包 ZIP</p>
-                  <p className="font-bold mt-0.5">{fmtBytes(overview.storage?.tmpZipBytes)} <span className="font-normal text-[11px] text-[#8C887E]">({overview.storage?.tmpZipFiles || 0} 个)</span></p>
+                  <p className="text-[#8C887E]">服务端下载落盘</p>
+                  <p className="font-bold mt-0.5 text-emerald-700">0 B <span className="font-normal text-[11px] text-[#8C887E]">(纯客户端生成)</span></p>
                 </div>
                 <div className="p-3 rounded-xl bg-[#FAF9F6] border border-[#EBE8E0]">
                   <p className="text-[#8C887E]">Feed 列表缓存</p>
@@ -467,7 +542,7 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
             <div className="bg-white rounded-2xl p-5 border border-[#EBE8E0] space-y-2.5">
               <h3 className="font-bold text-sm">Cloudflare Tunnel 公网投射指引</h3>
               <p className="text-xs text-[#6E6B64] leading-relaxed">
-                本服务已做单端口统一托管、强缓存静态资源、`CF-Connecting-IP` 真实 IP 透传、异步 ZIP 防 524 超时与全站 `no-referrer` 脱敏。直接用一条隧道指向 8787 即可：
+                本服务已做单端口统一托管、强缓存静态资源、`CF-Connecting-IP` 真实 IP 透传、纯客户端零落盘 PDF/ZIP 导出与全站 `no-referrer` 脱敏。直接用一条隧道指向 8787 即可：
               </p>
               <code className="block p-3 rounded-xl bg-[#1A1A1E] text-[#F2D59B] text-xs font-mono overflow-x-auto">
                 cloudflared tunnel --url http://127.0.0.1:8787
@@ -632,47 +707,206 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
             </div>
 
             <div className="bg-white rounded-2xl p-5 border border-[#EBE8E0] space-y-4">
-              <h3 className="font-bold text-sm">邀请码列表 ({invites.length})</h3>
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <div>
+                  <h3 className="font-bold text-sm">朋友邀请码管理 ({invites.length})</h3>
+                  <p className="text-[11px] text-[#76736B] mt-0.5">
+                    可精确控制每个邀请码的可用次数与有效小时数，到期或删除后已解锁会话立即失效。
+                  </p>
+                </div>
+              </div>
+
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  await adminApi.createInvite({ code: invCode || undefined, note: invNote, maxUses: Number(invMax || 0), expiresInDays: Number(invDays || 0) });
-                  setInvCode('');
-                  setInvNote('');
-                  setInvites((await adminApi.listInvites()).list || []);
-                  flash('邀请码已创建');
+                  try {
+                    const r = await adminApi.createInvite({
+                      code: invCode.trim() || undefined,
+                      note: invNote.trim(),
+                      maxUses: Math.max(0, Number(invMax || 0)),
+                      expiresInHours: Math.max(0, Number(invHours || 0)),
+                    });
+                    setInvCode('');
+                    setInvNote('');
+                    setInvites((await adminApi.listInvites()).list || []);
+                    flash(`邀请码 ${r?.invite?.code || ''} 已创建`);
+                  } catch (err: any) {
+                    flash('创建失败：' + (err?.message || '请检查邀请码格式（4-32位字母/数字）'));
+                  }
                 }}
-                className="grid grid-cols-2 sm:grid-cols-5 gap-2"
+                className="rounded-xl bg-[#FAF9F6] border border-[#EBE8E0] p-4 space-y-3.5"
               >
-                <input value={invCode} onChange={(e) => setInvCode(e.target.value)} placeholder="留空自动生成" className="px-3 py-2 rounded-xl bg-[#F7F6F2] border border-[#E5E1D6] text-xs" />
-                <input value={invNote} onChange={(e) => setInvNote(e.target.value)} placeholder="备注" className="px-3 py-2 rounded-xl bg-[#F7F6F2] border border-[#E5E1D6] text-xs" />
-                <input value={invMax} onChange={(e) => setInvMax(e.target.value)} type="number" placeholder="最大次数" className="px-3 py-2 rounded-xl bg-[#F7F6F2] border border-[#E5E1D6] text-xs" />
-                <input value={invDays} onChange={(e) => setInvDays(e.target.value)} type="number" placeholder="有效天数" className="px-3 py-2 rounded-xl bg-[#F7F6F2] border border-[#E5E1D6] text-xs" />
-                <button type="submit" className="px-3 py-2 rounded-xl bg-[#1F1E1B] text-white text-xs font-medium flex items-center justify-center gap-1 cursor-pointer">
-                  <Plus className="w-3.5 h-3.5" /> 生成邀请码
-                </button>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                  <div>
+                    <label className="block font-medium text-[#4A4842] mb-1">
+                      自定义邀请码 <span className="text-[#9A968C] font-normal">（选填）</span>
+                    </label>
+                    <input
+                      value={invCode}
+                      onChange={(e) => setInvCode(e.target.value)}
+                      placeholder="留空自动生成 8 位随机码"
+                      className="w-full px-3 py-2 rounded-xl bg-white border border-[#E5E1D6] font-mono focus:outline-none focus:border-[#C3241E]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-medium text-[#4A4842] mb-1">
+                      备注说明 <span className="text-[#9A968C] font-normal">（选填）</span>
+                    </label>
+                    <input
+                      value={invNote}
+                      onChange={(e) => setInvNote(e.target.value)}
+                      placeholder="如：给朋友临时查阅"
+                      className="w-full px-3 py-2 rounded-xl bg-white border border-[#E5E1D6] focus:outline-none focus:border-[#C3241E]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-medium text-[#4A4842] mb-1">
+                      可用次数上限 <span className="text-[#9A968C] font-normal">（0 = 不限）</span>
+                    </label>
+                    <div className="relative">
+                      <input
+                        value={invMax}
+                        onChange={(e) => setInvMax(e.target.value)}
+                        type="number"
+                        min={0}
+                        className="w-full px-3 py-2 pr-8 rounded-xl bg-white border border-[#E5E1D6] font-mono focus:outline-none focus:border-[#C3241E]"
+                      />
+                      <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-[#8C887E]">次</span>
+                    </div>
+                    <div className="flex items-center gap-1 flex-wrap mt-1.5">
+                      {[
+                        ['1', '1次'],
+                        ['5', '5次'],
+                        ['20', '20次'],
+                        ['0', '不限'],
+                      ].map(([v, lbl]) => (
+                        <button
+                          key={v}
+                          type="button"
+                          onClick={() => setInvMax(v)}
+                          className={`px-1.5 py-0.5 rounded border text-[10px] cursor-pointer ${
+                            invMax === v ? 'bg-[#FCEAEA] border-[#C3241E]/40 text-[#C3241E] font-medium' : 'bg-white border-[#E5E1D6] text-[#6E6B64]'
+                          }`}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block font-medium text-[#4A4842] mb-1">
+                      有效时长（小时） <span className="text-[#9A968C] font-normal">（0 = 永久）</span>
+                    </label>
+                    <div className="relative">
+                      <input
+                        value={invHours}
+                        onChange={(e) => setInvHours(e.target.value)}
+                        type="number"
+                        min={0}
+                        step="any"
+                        className="w-full px-3 py-2 pr-10 rounded-xl bg-white border border-[#E5E1D6] font-mono focus:outline-none focus:border-[#C3241E]"
+                      />
+                      <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-[#8C887E]">小时</span>
+                    </div>
+                    <div className="flex items-center gap-1 flex-wrap mt-1.5">
+                      {[
+                        ['1', '1h'],
+                        ['6', '6h'],
+                        ['24', '24h'],
+                        ['72', '3天'],
+                        ['168', '7天'],
+                        ['0', '永久'],
+                      ].map(([v, lbl]) => (
+                        <button
+                          key={v}
+                          type="button"
+                          onClick={() => setInvHours(v)}
+                          className={`px-1.5 py-0.5 rounded border text-[10px] cursor-pointer ${
+                            invHours === v ? 'bg-[#FCEAEA] border-[#C3241E]/40 text-[#C3241E] font-medium' : 'bg-white border-[#E5E1D6] text-[#6E6B64]'
+                          }`}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between flex-wrap gap-2 pt-1">
+                  <span className="text-[11px] text-[#8C887E]">
+                    当前规则：{Number(invMax || 0) > 0 ? `最多验证 ${invMax} 次` : '不限验证次数'} ·{' '}
+                    {Number(invHours || 0) > 0 ? `自生成起 ${invHours} 小时内有效` : '永久有效'}
+                  </span>
+                  <button type="submit" className="px-4 py-2 rounded-xl bg-[#1F1E1B] hover:bg-black text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer">
+                    <Plus className="w-3.5 h-3.5" /> 生成邀请码
+                  </button>
+                </div>
               </form>
 
               <div className="divide-y divide-[#F2F0EA]">
-                {invites.map((inv) => (
-                  <div key={inv.code} className="py-2.5 flex items-center justify-between text-xs">
-                    <div>
-                      <span className="font-mono font-bold text-[#C3241E] mr-2">{inv.code}</span>
-                      <span className="text-[#76736B]">{inv.note || '无备注'}</span>
-                      <span className="ml-3 text-[#9A968C]">已用 {inv.used_count} / {inv.max_uses || '∞'}</span>
+                {invites.length === 0 && (
+                  <p className="py-4 text-center text-xs text-[#9A968C]">暂无邀请码，填写上方参数或调用本机 API 即可生成</p>
+                )}
+                {invites.map((inv) => {
+                  const exp = fmtInviteExpiry(inv.expires_at);
+                  const exhausted = inv.max_uses > 0 && inv.used_count >= inv.max_uses;
+                  return (
+                    <div key={inv.code} className="py-2.5 flex items-center justify-between gap-2 text-xs flex-wrap">
+                      <div className="flex items-center gap-2 flex-wrap min-w-0">
+                        <span className="font-mono font-bold text-[#C3241E]">{inv.code}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(inv.code).then(() => flash(`已复制邀请码 ${inv.code}`)).catch(() => {});
+                          }}
+                          className="p-1 rounded-md hover:bg-[#F2F0EA] text-[#8C887E] hover:text-[#1F1E1B] cursor-pointer"
+                          title="复制邀请码"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                        </button>
+                        <span className="text-[#5E5B54]">{inv.note || '无备注'}</span>
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] ${exhausted ? 'bg-rose-50 text-rose-700' : 'bg-[#F5F3EE] text-[#6E6B64]'}`}>
+                          已用 {inv.used_count} / {inv.max_uses > 0 ? `${inv.max_uses} 次` : '不限'}
+                        </span>
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] ${exp.expired ? 'bg-rose-50 text-rose-700' : 'bg-emerald-50 text-emerald-700'}`}>
+                          {exp.label}
+                        </span>
+                      </div>
+                      <button
+                        onClick={async () => {
+                          await adminApi.deleteInvite(inv.code);
+                          setInvites((await adminApi.listInvites()).list || []);
+                          flash(`已删除邀请码 ${inv.code}`);
+                        }}
+                        className="p-1.5 text-[#9A968C] hover:text-[#C3241E] cursor-pointer shrink-0"
+                        title="删除邀请码"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
                     </div>
-                    <button
-                      onClick={async () => {
-                        await adminApi.deleteInvite(inv.code);
-                        setInvites((await adminApi.listInvites()).list || []);
-                      }}
-                      className="p-1.5 text-[#9A968C] hover:text-[#C3241E] cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
+
+              <details className="rounded-xl bg-[#FAF9F6] border border-[#EBE8E0] p-3 text-xs">
+                <summary className="font-medium text-[#4A4842] cursor-pointer select-none">
+                  本机免鉴权邀请码 API（仅限 127.0.0.1 直连，公网 / Tunnel 自动 403 拒绝）
+                </summary>
+                <div className="mt-2.5 space-y-2 text-[11px] text-[#5E5B54]">
+                  <p>
+                    接口：<code className="px-1.5 py-0.5 rounded bg-white border border-[#E5E1D6] font-mono">POST http://127.0.0.1:8787/api/local/invites</code>（同时支持 <code className="font-mono">GET</code> 列表与 <code className="font-mono">DELETE /api/local/invites/:code</code>）
+                  </p>
+                  <p>参数（JSON Body 或 URL Query 均可）：<code className="font-mono">hours</code>（有效小时数，0 为永久）、<code className="font-mono">maxUses</code>（次数上限，0 为不限）、<code className="font-mono">note</code>（备注）、<code className="font-mono">code</code>（自定义码，选填）、<code className="font-mono">enableGate</code>（设为 true 可同时切到邀请码门禁）。</p>
+                  <pre className="p-2.5 rounded-lg bg-[#1A1A1E] text-[#E5E3DC] overflow-x-auto font-mono text-[11px] leading-relaxed">{`# PowerShell 一行生成 6 小时 / 3 次有效的朋友邀请码
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8787/api/local/invites" -ContentType "application/json" -Body '{"hours":6,"maxUses":3,"note":"给朋友"}'
+
+# curl Query 方式
+curl -X POST "http://127.0.0.1:8787/api/local/invites?hours=12&maxUses=2&note=friend"`}</pre>
+                </div>
+              </details>
             </div>
           </div>
         )}
@@ -716,6 +950,28 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
                   >
                     立即刷新 Token
                   </button>
+                  {(overview?.ztAccount?.hasToken || overview?.ztAccount?.mobileMasked || overview?.ztAccount?.encryptUserId || overview?.ztAccount?.hasSavedPassword) && (
+                    <button
+                      onClick={async () => {
+                        if (!window.confirm('确认退出当前纸条账号并清除本机已保存的 Token、UID 与密码吗？（已归档的本地文章不会删除）')) return;
+                        try {
+                          await adminApi.ztLogout();
+                          setProbeRes(null);
+                          setAccMobile('');
+                          setAccPassword('');
+                          setAccToken('');
+                          setAccUid('');
+                          flash('已退出纸条账号并清除本机登录凭据');
+                          loadAll();
+                        } catch (e: any) {
+                          flash('退出失败：' + (e?.message || ''));
+                        }
+                      }}
+                      className="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    >
+                      <LogOut className="w-3.5 h-3.5" /> 退出纸条账号
+                    </button>
+                  )}
                 </div>
               </div>
               {probeRes && (
@@ -889,7 +1145,13 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
                       setProbeRes(r.probe || null);
                       setAccPassword('');
                       setAccToken('');
-                      flash(r.probe?.ok ? '账号信息已加密保存并探活通过！' : '账号信息已加密写入 Vault 并同步生效');
+                      flash(
+                        r.loginError
+                          ? `配置已保存，但自动账密登录失败：${r.loginError}`
+                          : r.probe?.ok
+                          ? '账号信息已加密保存并登录验证通过！'
+                          : '账号信息已加密写入 Vault 并同步生效'
+                      );
                       loadAll();
                     } catch (e: any) {
                       flash('保存失败：' + (e?.message || ''));
@@ -1119,9 +1381,9 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
                   <p className="text-[10px] text-[#9A968C]">{overview?.storage?.mediaCacheFiles || 0} 个媒体文件</p>
                 </div>
                 <div className="p-3 rounded-xl bg-[#FAF9F6] border border-[#EBE8E0]">
-                  <p className="text-[#8C887E]">临时 ZIP 占用</p>
-                  <p className="font-bold mt-0.5">{fmtBytes(overview?.storage?.tmpZipBytes)}</p>
-                  <p className="text-[10px] text-[#9A968C]">{overview?.storage?.tmpZipFiles || 0} 个文件</p>
+                  <p className="text-[#8C887E]">服务端下载落盘</p>
+                  <p className="font-bold mt-0.5 text-emerald-700">0 B</p>
+                  <p className="text-[10px] text-[#9A968C]">PDF/ZIP 全部在浏览器本地生成</p>
                 </div>
                 <div className="p-3 rounded-xl bg-[#FAF9F6] border border-[#EBE8E0]">
                   <p className="text-[#8C887E]">SQLite 总占用</p>
@@ -1422,10 +1684,16 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
                   <div className="flex gap-2">
                     <input type="password" value={newAdminPwd} onChange={(e) => setNewAdminPwd(e.target.value)} placeholder="新管理员密码" className="flex-1 px-3 py-2 rounded-xl bg-[#F7F6F2] border border-[#E5E1D6] text-xs" />
                     <button
-                      onClick={() => {
+                      onClick={async () => {
                         if (newAdminPwd.length < 8) return flash('密码至少 8 位');
-                        saveSettings({ newAdminPassword: newAdminPwd }, '密码已更新，请重新登录');
-                        setNewAdminPwd('');
+                        const ok = await saveSettings({ newAdminPassword: newAdminPwd }, '密码已更新，请重新登录');
+                        if (ok) {
+                          setNewAdminPwd('');
+                          await adminApi.logout().catch(() => {});
+                          setAdminToken('');
+                          setGuideOpen(false);
+                          setAuthed(false);
+                        }
                       }}
                       className="px-3 py-2 rounded-xl bg-[#C3241E] text-white text-xs cursor-pointer"
                     >
@@ -1540,6 +1808,12 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
           </div>
         )}
       </main>
+      <AdminTutorialModal
+        open={guideOpen}
+        authed={true}
+        onClose={() => setGuideOpen(false)}
+        onSelectTab={(targetTab) => setTab(targetTab)}
+      />
     </div>
   );
 };

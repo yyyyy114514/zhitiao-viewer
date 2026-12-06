@@ -54,9 +54,11 @@ class CrawlWorker {
   kick() {
     if (this.running || this.paused) return;
     this.running = true;
-    this._loop().finally(() => {
-      this.running = false;
-    });
+    this._loop()
+      .catch(() => {})
+      .finally(() => {
+        this.running = false;
+      });
   }
 
   async _loop() {
@@ -69,10 +71,10 @@ class CrawlWorker {
         break;
       }
 
-      const nextJob = this.store
-        .listCrawlJobs(50)
-        .reverse()
-        .find((j) => j.status === 'queued' || j.status === 'running');
+      const nextJob =
+        typeof this.store.nextPendingCrawlJob === 'function'
+          ? this.store.nextPendingCrawlJob()
+          : (this.store.listCrawlJobs(1000) || []).reverse().find((j) => j.status === 'queued' || j.status === 'running');
       if (!nextJob) break;
 
       if (this.cancelledIds.has(nextJob.id)) {
@@ -89,13 +91,13 @@ class CrawlWorker {
         this.store.updateCrawlJob(nextJob.id, { total_items: total, done_items: 0, failed_items: 0 });
 
         for (const item of items) {
-          if (this.paused) {
-            this.store.updateCrawlJob(nextJob.id, { status: 'queued', done_items: done, failed_items: failed });
-            return;
-          }
           if (this.cancelledIds.has(nextJob.id)) {
             this.store.updateCrawlJob(nextJob.id, { status: 'cancelled', done_items: done, failed_items: failed });
             break;
+          }
+          if (this.paused) {
+            this.store.updateCrawlJob(nextJob.id, { status: 'queued', done_items: done, failed_items: failed });
+            return;
           }
           this.syncDay();
           if (this.todayCrawled >= Number(this.store.getSettings().dailyCrawlLimit || 200)) {
@@ -122,10 +124,23 @@ class CrawlWorker {
         }
 
         if (!this.cancelledIds.has(nextJob.id)) {
-          this.store.updateCrawlJob(nextJob.id, { status: 'done', done_items: done, failed_items: failed });
+          if (total > 0 && done === 0 && failed > 0) {
+            this.store.updateCrawlJob(nextJob.id, {
+              status: 'failed',
+              done_items: done,
+              failed_items: failed,
+              error_msg: `全部 ${failed} 项抓取失败`,
+            });
+          } else {
+            this.store.updateCrawlJob(nextJob.id, { status: 'done', done_items: done, failed_items: failed });
+          }
         }
       } catch (e) {
-        this.store.updateCrawlJob(nextJob.id, { status: 'failed', error_msg: String(e && e.message).slice(0, 300) });
+        if (this.cancelledIds.has(nextJob.id)) {
+          this.store.updateCrawlJob(nextJob.id, { status: 'cancelled' });
+        } else {
+          this.store.updateCrawlJob(nextJob.id, { status: 'failed', error_msg: String(e && e.message).slice(0, 300) });
+        }
       }
     }
   }

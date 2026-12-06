@@ -6,11 +6,11 @@
 const fs = require('fs');
 const path = require('path');
 const { DatabaseSync } = require('node:sqlite');
-const { DATA_DIR } = require('./vault');
-const { htmlToText } = require('./html2text');
+const { DATA_DIR, APP_ROOT } = require('./vault');
+const { htmlToText, parseQuoteTitle } = require('./html2text');
 
 const DB_FILE = path.join(DATA_DIR, 'archive.sqlite');
-const ROOT = path.join(__dirname, '..');
+const ROOT = APP_ROOT;
 
 const STOP = new Set([
   '的', '了', '和', '是', '就', '都', '而', '及', '与', '着', '或', '一个', '没有', '我们', '你们', '他们',
@@ -39,6 +39,510 @@ function tokenize(text) {
     }
   }
   return out;
+}
+
+function extractTagsList(categoryStr, payload) {
+  const set = new Set();
+  const addRaw = (val) => {
+    if (!val) return;
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (typeof item === 'string') addRaw(item);
+        else if (item && typeof item === 'object' && item.tagName) addRaw(item.tagName);
+      }
+      return;
+    }
+    for (const part of String(val).split(/[\/,，·・|]+/)) {
+      const clean = part.trim();
+      if (clean && clean.length <= 24) set.add(clean);
+    }
+  };
+  addRaw(categoryStr);
+  if (payload && typeof payload === 'object') {
+    if (payload.categories) {
+      addRaw(payload.categories.primary);
+      addRaw(payload.categories.secondary);
+    }
+    addRaw(payload.articlePrimaryCategory);
+    addRaw(payload.articleSecondaryCategory);
+    addRaw(payload.primaryHomeContentCategory);
+    addRaw(payload.categoryName);
+    addRaw(payload.tags);
+    if (payload.circle && payload.circle.name) addRaw(payload.circle.name);
+  }
+  return [...set];
+}
+
+function toChinaDateStr(ms) {
+  const n = Number(ms || 0);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  return new Date(n + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+function splitSearchWords(input) {
+  if (!input) return [];
+  if (Array.isArray(input)) {
+    return input.flatMap((x) => splitSearchWords(x));
+  }
+  return String(input)
+    .split(/[\s,，;；]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function parseInlineSearchSyntax(rawQuery) {
+  const out = {
+    generalWords: [],
+    mustWords: [],
+    anyWords: [],
+    exactPhrases: [],
+    excludeWords: [],
+    titleWords: [],
+    bodyWords: [],
+    authors: [],
+    tags: [],
+    examYears: [],
+    regions: [],
+    ids: [],
+    hasOrOperator: false,
+  };
+  let s = String(rawQuery || '').trim();
+  if (!s) return out;
+
+  // Extract quoted exact phrases ("..." or “...”)
+  s = s.replace(/["“]([^"”]{1,80})["”]/g, (_, phrase) => {
+    const clean = String(phrase || '').trim();
+    if (clean) out.exactPhrases.push(clean);
+    return ' ';
+  });
+
+  const tokens = s.split(/\s+/).filter(Boolean);
+  for (const tok of tokens) {
+    if (/^(?:OR|\|)$/i.test(tok)) {
+      out.hasOrOperator = true;
+      continue;
+    }
+    if (/^AND$/i.test(tok)) continue;
+
+    const fieldM = tok.match(/^(title|标题|body|正文|content|author|作者|tag|cat|分类|year|年份|region|地区|id)[:：](.+)$/i);
+    if (fieldM) {
+      const k = fieldM[1].toLowerCase();
+      const v = fieldM[2].trim();
+      if (!v) continue;
+      if (k === 'title' || k === '标题') out.titleWords.push(v);
+      else if (k === 'body' || k === '正文' || k === 'content') out.bodyWords.push(v);
+      else if (k === 'author' || k === '作者') out.authors.push(v);
+      else if (k === 'tag' || k === 'cat' || k === '分类') out.tags.push(v);
+      else if (k === 'year' || k === '年份') out.examYears.push(v);
+      else if (k === 'region' || k === '地区') out.regions.push(v);
+      else if (k === 'id') out.ids.push(v);
+      continue;
+    }
+
+    if ((tok.startsWith('-') || tok.startsWith('!')) && tok.length > 1) {
+      out.excludeWords.push(tok.slice(1).trim());
+      continue;
+    }
+    if (tok.startsWith('+') && tok.length > 1) {
+      out.mustWords.push(tok.slice(1).trim());
+      continue;
+    }
+    out.generalWords.push(tok);
+  }
+  return out;
+}
+
+function clampInt(val, def, min, max) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return def;
+  return Math.min(Math.max(Math.trunc(n), min), max);
+}
+
+function hasUnsafeQuantifiedGroup(p) {
+  let escaped = false;
+  let inClass = false;
+  const stack = [];
+  for (let i = 0; i < p.length; i++) {
+    const ch = p[i];
+    if (escaped) { escaped = false; continue; }
+    if (ch === '\\') { escaped = true; continue; }
+    if (inClass) {
+      if (ch === ']') inClass = false;
+      continue;
+    }
+    if (ch === '[') { inClass = true; continue; }
+    if (ch === '(') {
+      if (stack.length > 0) stack[stack.length - 1].hasSubGroup = true;
+      stack.push({ hasAlt: false, hasQuant: false, hasSubGroup: false });
+      continue;
+    }
+    if (ch === '|' && stack.length > 0) {
+      stack[stack.length - 1].hasAlt = true;
+      continue;
+    }
+    if (ch === ')') {
+      const top = stack.pop();
+      if (!top) continue;
+      const next = p[i + 1] || '';
+      const groupQuantified = next === '+' || next === '*' || next === '{';
+      if (groupQuantified && (top.hasAlt || top.hasQuant || top.hasSubGroup)) {
+        return true;
+      }
+      if (stack.length > 0) {
+        if (top.hasQuant || groupQuantified) stack[stack.length - 1].hasQuant = true;
+        if (top.hasAlt) stack[stack.length - 1].hasAlt = true;
+      }
+      continue;
+    }
+    if ((ch === '+' || ch === '*' || ch === '{') && stack.length > 0) {
+      stack[stack.length - 1].hasQuant = true;
+    }
+  }
+  return false;
+}
+
+function hasExcessiveQuantifiers(p) {
+  let escaped = false;
+  let inClass = false;
+  let prevBroad = false;
+  let broadQuants = 0;
+  let totalVarQuants = 0;
+  for (let i = 0; i < p.length; i++) {
+    const ch = p[i];
+    if (escaped) {
+      escaped = false;
+      prevBroad = ch === 's' || ch === 'S' || ch === 'w' || ch === 'W' || ch === 'd' || ch === 'D';
+      continue;
+    }
+    if (ch === '\\') { escaped = true; continue; }
+    if (inClass) {
+      if (ch === ']') {
+        inClass = false;
+        prevBroad = true;
+      }
+      continue;
+    }
+    if (ch === '[') { inClass = true; prevBroad = false; continue; }
+    if (ch === '.') { prevBroad = true; continue; }
+    if (ch === '*' || ch === '+') {
+      totalVarQuants++;
+      if (prevBroad) broadQuants++;
+      prevBroad = false;
+      continue;
+    }
+    if (ch === '{') {
+      const close = p.indexOf('}', i + 1);
+      if (close > i) {
+        const body = p.slice(i + 1, close);
+        const m = body.match(/^(\d+)(,(\d*))?$/);
+        if (m) {
+          const min = Number(m[1]);
+          const hasComma = Boolean(m[2]);
+          const max = m[3] ? Number(m[3]) : Infinity;
+          if (hasComma && max !== min) {
+            totalVarQuants++;
+            if (prevBroad || max === Infinity) broadQuants++;
+          }
+          i = close;
+          prevBroad = false;
+          continue;
+        }
+      }
+    }
+    if (ch !== '?') prevBroad = false;
+  }
+  return broadQuants > 1 || totalVarQuants > 3;
+}
+
+function buildSafeRegex(pattern) {
+  const p = String(pattern || '').trim();
+  if (!p) return { regex: null, error: '' };
+  if (p.length > 80) return { regex: null, error: 'regex_too_long' };
+  // Reject nested quantifiers, quantified alternations, backreferences, and multi-wildcard polynomial ReDoS
+  if (
+    /(\+|\*|\{\d+,\d*\})[\s)]*(\+|\*|\?|\{)/.test(p) ||
+    /\\[1-9]/.test(p) ||
+    hasUnsafeQuantifiedGroup(p) ||
+    hasExcessiveQuantifiers(p)
+  ) {
+    return { regex: null, error: 'regex_unsafe_quantifier' };
+  }
+  try {
+    return { regex: new RegExp(p, 'i'), error: '' };
+  } catch {
+    return { regex: null, error: 'regex_invalid_syntax' };
+  }
+}
+
+function normalizeGradeCode(g) {
+  const s = String(g || '').trim().toLowerCase();
+  if (s === '2' || s === 'senior' || s === '高中' || s === '高考') return '2';
+  if (s === '1' || s === 'junior' || s === '初中' || s === '中考') return '1';
+  if (s === '3' || s === 'primary' || s === '小学' || s === '小升初') return '3';
+  return '';
+}
+
+function matchesGradeConstraint(item, targetGrades, strictGrade = false) {
+  if (!Array.isArray(targetGrades) || !targetGrades.length) return true;
+  const targets = new Set(targetGrades.map(normalizeGradeCode).filter(Boolean));
+  if (!targets.size) return true;
+
+  const detected = new Set();
+  const rawGrades = String(item.grades || '').trim();
+  if (rawGrades) {
+    if (/高中|高考|高一|高二|高三/.test(rawGrades)) detected.add('2');
+    if (/初中|中考|初一|初二|初三/.test(rawGrades)) detected.add('1');
+    if (/小学|小升初/.test(rawGrades)) detected.add('3');
+    // Zhitiao article.grades internal numeric codes: 3/31..33 = 高中, 2/21..23 = 初中, 1/11..16 = 小学, 321/40/99 = all
+    for (const part of rawGrades.split(/[,\s]+/).map((x) => x.trim()).filter(Boolean)) {
+      if (part === '321' || part === '40' || part === '99') {
+        detected.add('2');
+        detected.add('1');
+        detected.add('3');
+      } else if (part === '3' || /^3[1-3]$/.test(part)) {
+        detected.add('2');
+      } else if (part === '2' || /^2[1-3]$/.test(part)) {
+        detected.add('1');
+      } else if (part === '1' || /^1[1-6]$/.test(part)) {
+        detected.add('3');
+      }
+    }
+  }
+
+  const metaText = `${item.title || ''} ${item.subtitle || ''} ${(item.categories || []).join(' ')}`;
+  if (/高中|高考|高一|高二|高三/.test(metaText)) detected.add('2');
+  if (/初中|中考|初一|初二|初三/.test(metaText)) detected.add('1');
+  if (/小学|小升初|看图写话/.test(metaText)) detected.add('3');
+
+  for (const t of targets) {
+    if (detected.has(t)) return true;
+  }
+  if (detected.size === 0) return !strictGrade;
+  return false;
+}
+
+function normalizeAdvancedSpec(raw = {}) {
+  const inline = parseInlineSearchSyntax(raw.q || raw.word || '');
+  const logic = raw.logic === 'or' || (raw.logic !== 'and' && inline.hasOrOperator) ? 'or' : 'and';
+  const allowedFields = new Set(['title', 'subtitle', 'content', 'author', 'category', 'id']);
+  const rawFields = Array.isArray(raw.fields) ? raw.fields.filter((f) => allowedFields.has(f)) : [];
+  const fields = rawFields.length ? rawFields : ['title', 'subtitle', 'content', 'author', 'category', 'id'];
+
+  const allowedKinds = new Set(['article', 'quote', 'fanwen', 'topic', 'post']);
+  const kinds = Array.isArray(raw.kinds) ? raw.kinds.filter((k) => allowedKinds.has(k)) : [];
+  const grades = Array.isArray(raw.grades) ? raw.grades.map(normalizeGradeCode).filter(Boolean) : [];
+  const categories = [...new Set([...splitSearchWords(raw.categories), ...inline.tags])];
+  const genres = [...new Set(splitSearchWords(raw.genres))];
+  const exactPhrases = [...new Set([...(raw.exactPhrase ? [String(raw.exactPhrase).trim()] : []), ...inline.exactPhrases].filter(Boolean))];
+  const mustWords = [...new Set([...splitSearchWords(raw.mustWords), ...inline.mustWords])];
+  const anyWords = [...new Set(splitSearchWords(raw.anyWords))];
+  const excludeWords = [...new Set([...splitSearchWords(raw.excludeWords), ...inline.excludeWords])];
+  const authors = [...new Set([...(raw.author ? [String(raw.author).trim()] : []), ...inline.authors].filter(Boolean))];
+  const examYears = [...new Set([...(raw.examYear ? [String(raw.examYear).trim()] : []), ...inline.examYears].filter(Boolean))];
+  const regions = [...new Set([...(raw.region ? [String(raw.region).trim()] : []), ...inline.regions].filter(Boolean))];
+  const ids = [...new Set([...(raw.id ? [String(raw.id).trim()] : []), ...inline.ids].filter(Boolean))];
+
+  const { regex, error: regexError } = buildSafeRegex(raw.regex);
+  const minWords = Math.max(0, Number(raw.minWords || 0) || 0);
+  const maxWords = Math.max(0, Number(raw.maxWords || 0) || 0);
+  const minHot = Math.max(0, Number(raw.minHot || 0) || 0);
+  const dateFrom = /^\d{4}-\d{2}-\d{2}$/.test(String(raw.dateFrom || '').trim()) ? String(raw.dateFrom).trim() : '';
+  const dateTo = /^\d{4}-\d{2}-\d{2}$/.test(String(raw.dateTo || '').trim()) ? String(raw.dateTo).trim() : '';
+  const validSorts = new Set(['relevance', 'newest', 'oldest', 'hot_desc', 'words_desc', 'words_asc', 'archived_desc']);
+  const sort = validSorts.has(raw.sort) ? raw.sort : 'relevance';
+  const source = ['hybrid', 'online', 'local'].includes(raw.source) ? raw.source : 'hybrid';
+  const page = Math.max(1, Number(raw.page || 1) || 1);
+  const size = Math.min(Math.max(1, Number(raw.size || 24) || 24), 60);
+
+  return {
+    rawQ: String(raw.q || raw.word || '').trim(),
+    generalWords: inline.generalWords,
+    logic,
+    mustWords,
+    anyWords,
+    exactPhrases,
+    excludeWords,
+    titleWords: inline.titleWords,
+    bodyWords: inline.bodyWords,
+    authors,
+    ids,
+    regex,
+    regexPattern: String(raw.regex || '').trim(),
+    regexError,
+    fields,
+    source,
+    kinds,
+    grades,
+    strictGrade: Boolean(raw.strictGrade),
+    categories,
+    genres,
+    examYears,
+    regions,
+    dateFrom,
+    dateTo,
+    minWords,
+    maxWords,
+    minHot,
+    hasCover: Boolean(raw.hasCover),
+    hasImages: Boolean(raw.hasImages),
+    hasNotes: Boolean(raw.hasNotes),
+    hasAudio: Boolean(raw.hasAudio),
+    archivedOnly: Boolean(raw.archivedOnly),
+    quotePipeOnly: Boolean(raw.quotePipeOnly),
+    sort,
+    page,
+    size,
+  };
+}
+
+function evaluateAdvancedFilter(item, fullBodyText, spec) {
+  // 1. Exact ID match
+  if (spec.ids.length > 0 && !spec.ids.includes(String(item.id))) return false;
+
+  // 2. Content kind / subKind multi-select
+  if (spec.kinds.length > 0) {
+    const kindMatched = spec.kinds.some((k) => {
+      if (k === 'quote') return item.subKind === 'quote' || item.isQuote;
+      if (k === 'fanwen') return item.subKind === 'fanwen' || item.isModelEssay;
+      if (k === 'topic') return item.kind === 'topic';
+      if (k === 'post') return item.kind === 'post';
+      if (k === 'article') return item.kind === 'article' && !item.isQuote;
+      return false;
+    });
+    if (!kindMatched) return false;
+  }
+
+  // 3. Feature flags
+  if (spec.archivedOnly && !item.isArchived) return false;
+  if (spec.hasCover && !item.hasCover) return false;
+  if (spec.hasImages && !item.hasImages) return false;
+  if (spec.hasNotes && !item.hasNotes) return false;
+  if (spec.hasAudio && !item.hasAudio) return false;
+  if (spec.quotePipeOnly && !item.isQuote) return false;
+
+  // 4. Numeric ranges (word count & hot score)
+  if (spec.minHot > 0 && Number(item.hotScore || 0) < spec.minHot) return false;
+  if (spec.minWords > 0 || spec.maxWords > 0) {
+    const wc = Number(item.wordCount || 0);
+    if (wc <= 0) return false;
+    if (spec.minWords > 0 && wc < spec.minWords) return false;
+    if (spec.maxWords > 0 && wc > spec.maxWords) return false;
+  }
+
+  // 5. Date range (YYYY-MM-DD in Asia/Shanghai)
+  if (spec.dateFrom || spec.dateTo) {
+    const dStr = toChinaDateStr(item.dateTs || item.archivedAt);
+    if (!dStr) return false;
+    if (spec.dateFrom && dStr < spec.dateFrom) return false;
+    if (spec.dateTo && dStr > spec.dateTo) return false;
+  }
+
+  // 6. Grade constraint
+  if (spec.grades.length > 0 && !matchesGradeConstraint(item, spec.grades, spec.strictGrade)) return false;
+
+  // Prepare lowercase field texts for keyword/metadata checks
+  const titleL = String(item.title || '').toLowerCase();
+  const subL = String(item.subtitle || '').toLowerCase();
+  const authorL = String(item.author || '').toLowerCase();
+  const catL = (item.categories || []).join(' ').toLowerCase();
+  const bodyL = String(fullBodyText || item.snippet || '').toLowerCase();
+  const idL = String(item.id || '').toLowerCase();
+  const allL = `${titleL}\n${subL}\n${authorL}\n${catL}\n${bodyL}\n${idL}`;
+
+  // 7. Author, Category, Genre, Exam Year, Region
+  if (spec.authors.length > 0) {
+    const authorOk = spec.authors.some((a) => authorL.includes(a.toLowerCase()));
+    if (!authorOk) return false;
+  }
+  if (spec.categories.length > 0) {
+    const catTarget = `${catL} ${titleL} ${subL}`;
+    const catOk = spec.categories.some((c) => catTarget.includes(c.toLowerCase()));
+    if (!catOk) return false;
+  }
+  if (spec.genres.length > 0) {
+    const genreOk = spec.genres.some((g) => allL.includes(g.toLowerCase()));
+    if (!genreOk) return false;
+  }
+  if (spec.examYears.length > 0) {
+    const dateYear = toChinaDateStr(item.dateTs).slice(0, 4);
+    const yrTarget = `${titleL} ${subL} ${catL} ${dateYear}`;
+    const yrOk = spec.examYears.some((y) => yrTarget.includes(y.toLowerCase()));
+    if (!yrOk) return false;
+  }
+  if (spec.regions.length > 0) {
+    const regOk = spec.regions.some((r) => allL.includes(r.toLowerCase()));
+    if (!regOk) return false;
+  }
+
+  // 8. Field-scoped text pool for keyword rules
+  const fieldParts = [];
+  for (const f of spec.fields) {
+    if (f === 'title') fieldParts.push(titleL);
+    else if (f === 'subtitle') fieldParts.push(subL);
+    else if (f === 'content') fieldParts.push(bodyL);
+    else if (f === 'author') fieldParts.push(authorL);
+    else if (f === 'category') fieldParts.push(catL);
+    else if (f === 'id') fieldParts.push(idL);
+  }
+  const scopedL = fieldParts.join('\n');
+
+  // Exclude words (NOT across all visible fields)
+  for (const ex of spec.excludeWords) {
+    if (allL.includes(ex.toLowerCase())) return false;
+  }
+  // Exact phrases
+  for (const ph of spec.exactPhrases) {
+    if (!scopedL.includes(ph.toLowerCase())) return false;
+  }
+  // Must words (AND)
+  for (const mw of spec.mustWords) {
+    if (!scopedL.includes(mw.toLowerCase())) return false;
+  }
+  // Title / Body explicit field operators
+  for (const tw of spec.titleWords) {
+    if (!titleL.includes(tw.toLowerCase())) return false;
+  }
+  for (const bw of spec.bodyWords) {
+    if (!bodyL.includes(bw.toLowerCase())) return false;
+  }
+  // General words (AND vs OR)
+  if (spec.generalWords.length > 0) {
+    if (spec.logic === 'or') {
+      if (!spec.generalWords.some((w) => scopedL.includes(w.toLowerCase()))) return false;
+    } else {
+      for (const gw of spec.generalWords) {
+        if (!scopedL.includes(gw.toLowerCase())) return false;
+      }
+    }
+  }
+  // Any words (OR)
+  if (spec.anyWords.length > 0) {
+    if (!spec.anyWords.some((aw) => scopedL.includes(aw.toLowerCase()))) return false;
+  }
+  // Optional safe regex (capped input length to prevent linear scan spikes)
+  if (spec.regex && !spec.regex.test(scopedL.slice(0, 16000))) return false;
+
+  return true;
+}
+
+function sortSearchHits(list, sortMode = 'relevance') {
+  const arr = [...list];
+  if (sortMode === 'newest') {
+    arr.sort((a, b) => (b.dateTs || b.archivedAt || 0) - (a.dateTs || a.archivedAt || 0) || (b.score || 0) - (a.score || 0));
+  } else if (sortMode === 'oldest') {
+    arr.sort((a, b) => (a.dateTs || a.archivedAt || 9e15) - (b.dateTs || b.archivedAt || 9e15));
+  } else if (sortMode === 'hot_desc') {
+    arr.sort((a, b) => (b.hotScore || 0) - (a.hotScore || 0) || (b.score || 0) - (a.score || 0));
+  } else if (sortMode === 'words_desc') {
+    arr.sort((a, b) => (b.wordCount || 0) - (a.wordCount || 0) || (b.score || 0) - (a.score || 0));
+  } else if (sortMode === 'words_asc') {
+    arr.sort((a, b) => (a.wordCount || 999999) - (b.wordCount || 999999) || (b.score || 0) - (a.score || 0));
+  } else if (sortMode === 'archived_desc') {
+    arr.sort((a, b) => (b.archivedAt || 0) - (a.archivedAt || 0) || (b.score || 0) - (a.score || 0));
+  } else {
+    arr.sort((a, b) => (b.score || 0) - (a.score || 0) || (b.hotScore || 0) - (a.hotScore || 0));
+  }
+  return arr;
 }
 
 function termWeight(t) {
@@ -132,9 +636,11 @@ const DEFAULT_SETTINGS = {
 };
 
 class Store {
-  constructor() {
-    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-    this.db = new DatabaseSync(DB_FILE);
+  constructor(dbFile = DB_FILE) {
+    this.dbFile = dbFile || DB_FILE;
+    const dbDir = path.dirname(this.dbFile);
+    if (!fs.existsSync(dbDir)) fs.mkdirSync(dbDir, { recursive: true });
+    this.db = new DatabaseSync(this.dbFile);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;');
     this._settingsCache = null;
     this.initSchema();
@@ -342,7 +848,7 @@ class Store {
 
   // ---------- Feed Cache (Persistent across restarts + Offline fallback) ----------
   getFeedCache(cacheKey, allowStale = false) {
-    const lruHit = !allowStale ? this.lruGet('fc:' + cacheKey) : null;
+    const lruHit = this.lruGet('fc:' + cacheKey);
     if (lruHit !== null) return { hit: true, stale: false, data: lruHit };
 
     const row = this.db.prepare('SELECT payload_json, expires_at, updated_at FROM feed_cache WHERE cache_key = ?').get(cacheKey);
@@ -381,12 +887,17 @@ class Store {
     return { total: Number(total || 0), expired: Number(expired || 0) };
   }
 
-  pruneMaintenance({ auditLogMaxRows = 2000, purgeAllFeed = false } = {}) {
+  pruneMaintenance({ auditLogMaxRows = 2000, purgeAllFeed = false, staleGraceMs = 7 * 24 * 3600 * 1000, skipFeedPrune = false } = {}) {
     const now = Date.now();
-    const feedInfo = purgeAllFeed
-      ? this.db.prepare('DELETE FROM feed_cache').run()
-      : this.db.prepare('DELETE FROM feed_cache WHERE expires_at < ?').run(now);
-    const prunedFeedRows = Number((feedInfo && feedInfo.changes) || 0);
+    let prunedFeedRows = 0;
+    if (purgeAllFeed) {
+      const feedInfo = this.db.prepare('DELETE FROM feed_cache').run();
+      prunedFeedRows = Number((feedInfo && feedInfo.changes) || 0);
+    } else if (!skipFeedPrune) {
+      const cutoff = now - Math.max(0, Number(staleGraceMs || 0));
+      const feedInfo = this.db.prepare('DELETE FROM feed_cache WHERE expires_at < ?').run(cutoff);
+      prunedFeedRows = Number((feedInfo && feedInfo.changes) || 0);
+    }
     if (purgeAllFeed) {
       this.lruClear();
     } else {
@@ -429,8 +940,51 @@ class Store {
     this.docs.delete(docKey);
   }
 
-  _indexRow(row) {
+  _indexRow(row, payloadObj = null) {
     this._unindex(row.doc_key);
+    let payload = payloadObj;
+    if (!payload && row.payload_json) {
+      try {
+        payload = JSON.parse(row.payload_json);
+      } catch {
+        payload = null;
+      }
+    }
+    const p = payload && typeof payload === 'object' ? payload : {};
+    const plain = String(row.plain_text || '').slice(0, 24000);
+    const htmlBlob = String(p.contentHtml || p.html || '');
+    const exHtml = p.aiExample && p.aiExample.example ? String(p.aiExample.example) : '';
+    const wordCount = Math.max(0, Number(p.wordCount || 0) || plain.replace(/\s+/g, '').length);
+    const hasCover = Boolean(row.cover_pic);
+    const hasImages = Boolean(
+      hasCover ||
+        (Array.isArray(p.images) && p.images.length > 0) ||
+        /<img\b/i.test(htmlBlob) ||
+        /<img\b/i.test(exHtml)
+    );
+    const hasNotes = Boolean(/TextRemarks|pic_article_notes_/i.test(htmlBlob) || /TextRemarks|pic_article_notes_/i.test(exHtml));
+    const parsedT = row.kind === 'article' ? parseQuoteTitle(row.title || '', { coverPic: row.cover_pic, wordCount }) : { isQuote: false };
+    const isQuote = Boolean(
+      row.kind === 'article' &&
+        !hasCover &&
+        (parsedT.isQuote || (wordCount > 0 && wordCount <= 260 && /句子|名言|金句/.test(row.category || '')))
+    );
+    const tagsList = extractTagsList(row.category || '', p);
+    const isModelEssay = Boolean(
+      p.isModelEssay ||
+        (row.kind === 'article' && /范文|满分|高分|标杆|议论文|记叙文/.test(`${row.category || ''} ${tagsList.join(' ')} ${row.title || ''} ${row.subtitle || ''}`))
+    );
+    const praiseCount = Number(p.praiseCount || p.praise_count || p.concernCount || 0) || 0;
+    const collectCount = Number(p.collectCount || p.collect_count || 0) || 0;
+    const commentCount = Number(p.commentCount || p.comment_count || 0) || 0;
+    const hotScore = Math.max(
+      Number(p.readCount || p.readNum || 0) || 0,
+      Number(p.concernCount || 0) || 0,
+      praiseCount,
+      collectCount
+    );
+    const exampleNum = Number(p.exampleNum || (Array.isArray(p.linkArticles) ? p.linkArticles.length : 0) || (p.aiExample ? 1 : 0)) || 0;
+
     const entry = {
       doc_key: row.doc_key,
       kind: row.kind,
@@ -440,30 +994,42 @@ class Store {
       author: row.author || '',
       cover_pic: row.cover_pic || '',
       category: row.category || '',
+      tags_list: tagsList,
       grades: row.grades || '',
-      plain_text: String(row.plain_text || '').slice(0, 24000),
+      plain_text: plain,
+      word_count: wordCount,
+      has_cover: hasCover,
+      has_images: hasImages,
+      has_notes: hasNotes,
+      is_quote: isQuote,
+      is_model_essay: isModelEssay,
+      hot_score: hotScore,
+      praise_count: praiseCount,
+      collect_count: collectCount,
+      comment_count: commentCount,
+      example_num: exampleNum,
       has_audio: Number(row.has_audio || 0),
       source_ts: Number(row.source_ts || 0),
       archived_at: Number(row.archived_at || Date.now()),
       _tf: new Map(),
     };
-    const toks = tokenize(`${entry.title} ${entry.subtitle} ${entry.category} ${entry.plain_text}`);
+    const toks = tokenize(`${entry.title} ${entry.subtitle} ${entry.author} ${entry.category} ${tagsList.join(' ')} ${entry.plain_text}`);
     for (const t of toks) entry._tf.set(t, (entry._tf.get(t) || 0) + 1);
     for (const [t, tf] of entry._tf) {
-      let p = this.postings.get(t);
-      if (!p) {
-        p = new Map();
-        this.postings.set(t, p);
+      let postMap = this.postings.get(t);
+      if (!postMap) {
+        postMap = new Map();
+        this.postings.set(t, postMap);
       }
-      p.set(entry.doc_key, tf);
-      this.df.set(t, p.size);
+      postMap.set(entry.doc_key, tf);
+      this.df.set(t, postMap.size);
     }
     this.docs.set(entry.doc_key, entry);
   }
 
   hydrateIndex() {
     const rows = this.db
-      .prepare('SELECT doc_key, kind, item_id, title, subtitle, author, cover_pic, category, grades, plain_text, has_audio, source_ts, archived_at FROM archive_docs')
+      .prepare('SELECT doc_key, kind, item_id, title, subtitle, author, cover_pic, category, grades, plain_text, payload_json, has_audio, source_ts, archived_at FROM archive_docs')
       .all();
     for (const r of rows) this._indexRow(r);
   }
@@ -509,7 +1075,7 @@ class Store {
         row.source_ts,
         row.archived_at
       );
-    this._indexRow(row);
+    this._indexRow(row, payload);
     this.lruSet('doc:' + docKey, { ...payload, archivedAt: now }, 300000);
     return { docKey, archivedAt: now };
   }
@@ -656,9 +1222,13 @@ class Store {
       }
     }
 
-    // 2. Scan legacy api/index-store.json (historical indexed documents)
-    const legacyIndex = path.join(ROOT, 'index-store.json');
-    if (fs.existsSync(legacyIndex)) {
+    // 2. Scan legacy index-store.json (historical indexed documents, stored under data/ or legacy api/ root)
+    const legacyIndexCandidates = [
+      path.join(DATA_DIR, 'legacy-index-store.json'),
+      path.join(ROOT, 'index-store.json'),
+    ];
+    const legacyIndex = legacyIndexCandidates.find((p) => fs.existsSync(p));
+    if (legacyIndex) {
       try {
         const idxData = JSON.parse(fs.readFileSync(legacyIndex, 'utf8'));
         for (const doc of (idxData && idxData.docs) || []) {
@@ -762,26 +1332,37 @@ class Store {
   }
 
   listArchive({ kind = '', q = '', limit = 30, offset = 0 } = {}) {
-    const lim = Math.min(Math.max(Number(limit || 30), 1), 100);
-    const off = Math.max(Number(offset || 0), 0);
+    const lim = clampInt(limit, 30, 1, 100);
+    const off = clampInt(offset, 0, 0, 100000);
     if (q && q.trim()) {
       return this.searchArchive(q.trim(), { kind, limit: lim, offset: off });
     }
     const where = kind ? 'WHERE kind = ?' : '';
     const args = kind ? [kind] : [];
-    const total = this.db.prepare(`SELECT COUNT(*) AS c FROM archive_docs ${where}`).get(...args).c;
-    const rows = this.db
+    const hasBl = this._blacklist.length > 0;
+    if (!hasBl) {
+      const total = this.db.prepare(`SELECT COUNT(*) AS c FROM archive_docs ${where}`).get(...args).c;
+      const rows = this.db
+        .prepare(
+          `SELECT doc_key, kind, item_id, title, subtitle, author, cover_pic, category, grades, has_audio, source_ts, archived_at, substr(plain_text, 1, 140) AS snippet
+           FROM archive_docs ${where} ORDER BY archived_at DESC LIMIT ? OFFSET ?`
+        )
+        .all(...args, lim, off);
+      return { total, offset: off, limit: lim, hits: rows };
+    }
+    const allRows = this.db
       .prepare(
         `SELECT doc_key, kind, item_id, title, subtitle, author, cover_pic, category, grades, has_audio, source_ts, archived_at, substr(plain_text, 1, 140) AS snippet
-         FROM archive_docs ${where} ORDER BY archived_at DESC LIMIT ? OFFSET ?`
+         FROM archive_docs ${where} ORDER BY archived_at DESC`
       )
-      .all(...args, lim, off);
-    return { total, offset: off, limit: lim, hits: rows };
+      .all(...args)
+      .filter((r) => !this.isDocBlacklisted({ kind: r.kind, id: r.item_id, title: r.title, text: r.snippet }));
+    return { total: allRows.length, offset: off, limit: lim, hits: allRows.slice(off, off + lim) };
   }
 
   searchArchive(query, { kind = '', limit = 20, offset = 0 } = {}) {
-    const lim = Math.min(Math.max(Number(limit || 20), 1), 100);
-    const off = Math.max(Number(offset || 0), 0);
+    const lim = clampInt(limit, 20, 1, 100);
+    const off = clampInt(offset, 0, 0, 100000);
     const qs = [...new Set(tokenize(query))];
     if (!qs.length) return { total: 0, offset: off, limit: lim, query, hits: [], took: 0 };
 
@@ -852,6 +1433,144 @@ class Store {
     return (start > 0 ? '…' : '') + src.slice(start, end).trim() + (end < src.length ? '…' : '');
   }
 
+  _docToUnifiedItem(doc, score = 0, snippetTerms = []) {
+    const subKind =
+      doc.kind === 'post'
+        ? 'post'
+        : doc.kind === 'topic'
+        ? 'topic'
+        : doc.is_quote
+        ? 'quote'
+        : doc.is_model_essay
+        ? 'fanwen'
+        : 'article';
+    return {
+      uid: doc.doc_key,
+      kind: doc.kind,
+      subKind,
+      id: doc.item_id,
+      title: doc.title,
+      subtitle: doc.subtitle,
+      author: doc.author,
+      coverPic: doc.cover_pic,
+      categories: doc.tags_list || [],
+      grades: doc.grades || '',
+      snippet: snippetTerms.length ? this._makeSnippet(doc.plain_text, snippetTerms) : String(doc.plain_text || '').slice(0, 140),
+      wordCount: doc.word_count || 0,
+      dateTs: doc.source_ts || 0,
+      archivedAt: doc.archived_at || 0,
+      isArchived: true,
+      hasCover: Boolean(doc.has_cover),
+      hasImages: Boolean(doc.has_images),
+      hasNotes: Boolean(doc.has_notes),
+      hasAudio: Boolean(doc.has_audio),
+      isQuote: Boolean(doc.is_quote),
+      isModelEssay: Boolean(doc.is_model_essay),
+      hotScore: doc.hot_score || 0,
+      praiseCount: doc.praise_count || 0,
+      collectCount: doc.collect_count || 0,
+      exampleNum: doc.example_num || 0,
+      score: Number((score || 0).toFixed(3)),
+    };
+  }
+
+  getSearchFacets() {
+    const byKind = { article: 0, quote: 0, fanwen: 0, topic: 0, post: 0 };
+    const catCounts = new Map();
+    const authorCounts = new Map();
+    const yearSet = new Set();
+    let totalDocs = 0;
+
+    for (const doc of this.docs.values()) {
+      if (this.isDocBlacklisted(doc)) continue;
+      totalDocs++;
+      if (doc.kind === 'post') byKind.post++;
+      else if (doc.kind === 'topic') byKind.topic++;
+      else if (doc.is_quote) byKind.quote++;
+      else if (doc.is_model_essay) byKind.fanwen++;
+      else byKind.article++;
+
+      for (const tag of doc.tags_list || []) {
+        if (!tag || tag.length > 14 || /^\d{4}$/.test(tag)) continue;
+        catCounts.set(tag, (catCounts.get(tag) || 0) + 1);
+      }
+      if (doc.author && doc.author.length <= 20 && doc.author !== '匿名用户' && doc.author !== '该用户已注销') {
+        authorCounts.set(doc.author, (authorCounts.get(doc.author) || 0) + 1);
+      }
+      const dYear = toChinaDateStr(doc.source_ts).slice(0, 4);
+      if (/^20\d{2}$/.test(dYear)) yearSet.add(dYear);
+      const yrMatches = `${doc.title} ${(doc.tags_list || []).join(' ')}`.match(/20(?:1\d|2\d)/g);
+      if (yrMatches) for (const y of yrMatches) yearSet.add(y);
+    }
+
+    const topCategories = [...catCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 24)
+      .map(([name, count]) => ({ name, count }));
+    const topAuthors = [...authorCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 16)
+      .map(([name, count]) => ({ name, count }));
+    const years = [...yearSet].sort((a, b) => Number(b) - Number(a)).slice(0, 12);
+
+    return { totalDocs, byKind, topCategories, topAuthors, years };
+  }
+
+  advancedSearchArchive(rawSpec = {}) {
+    const t0 = Date.now();
+    const spec = rawSpec && rawSpec.fields ? rawSpec : normalizeAdvancedSpec(rawSpec);
+    const queryBag = [
+      ...spec.generalWords,
+      ...spec.mustWords,
+      ...spec.anyWords,
+      ...spec.exactPhrases,
+      ...spec.titleWords,
+      ...spec.bodyWords,
+    ].join(' ');
+    const qs = [...new Set(tokenize(queryBag))];
+    const N = Math.max(this.docs.size, 1);
+
+    const hits = [];
+    for (const doc of this.docs.values()) {
+      if (this.isDocBlacklisted(doc)) continue;
+      let sc = 0;
+      if (qs.length > 0) {
+        let matchedTerms = 0;
+        for (const t of qs) {
+          const tf = doc._tf ? doc._tf.get(t) : 0;
+          if (!tf) continue;
+          const df = this.df.get(t) || 1;
+          sc += (1 + Math.log(tf)) * Math.log(1 + N / df) * termWeight(t);
+          matchedTerms++;
+        }
+        const cov = matchedTerms / qs.length;
+        sc *= 0.6 + 0.8 * cov;
+        const tl = doc.title.toLowerCase();
+        let th = 0;
+        for (const t of qs) if (tl.includes(t)) th++;
+        if (th) sc *= 1 + 2 * Math.min(th / qs.length, 1);
+      } else {
+        // Pure filter browse without keywords: favor recently archived & popular docs slightly
+        sc = 1 + Math.log1p(doc.hot_score || 0) * 0.15;
+      }
+
+      const item = this._docToUnifiedItem(doc, sc, qs);
+      if (!evaluateAdvancedFilter(item, doc.plain_text, spec)) continue;
+      hits.push(item);
+    }
+
+    const sorted = sortSearchHits(hits, spec.sort);
+    const off = (spec.page - 1) * spec.size;
+    return {
+      total: sorted.length,
+      offset: off,
+      limit: spec.size,
+      took: Date.now() - t0,
+      allHits: sorted,
+      hits: sorted.slice(off, off + spec.size),
+    };
+  }
+
   archiveStats() {
     const byKind = {};
     const rows = this.db.prepare('SELECT kind, COUNT(*) AS c FROM archive_docs GROUP BY kind').all();
@@ -861,7 +1580,7 @@ class Store {
       total += r.c;
     }
     const feedCount = this.db.prepare('SELECT COUNT(*) AS c FROM feed_cache').get().c;
-    const dbBytes = fs.existsSync(DB_FILE) ? fs.statSync(DB_FILE).size : 0;
+    const dbBytes = fs.existsSync(this.dbFile) ? fs.statSync(this.dbFile).size : 0;
     return { total, byKind, terms: this.postings.size, feedCacheCount: feedCount, dbBytes };
   }
 
@@ -973,27 +1692,30 @@ class Store {
   isDocBlacklisted(doc) {
     if (!doc) return false;
     if (this.isIdBlacklisted(doc.kind, doc.item_id)) return true;
-    return this.isTextBlacklisted(`${doc.title || ''} ${doc.subtitle || ''}`);
+    return this.isTextBlacklisted(`${doc.title || ''} ${doc.subtitle || ''} ${doc.plain_text || ''} ${doc.text || ''}`);
+  }
+
+  _isItemObjectBlacklisted(item) {
+    if (!item || typeof item !== 'object') return false;
+    const a = item.article || item;
+    const id = a.id != null ? String(a.id) : '';
+    if (id && (this.isIdBlacklisted('article', id) || this.isIdBlacklisted('post', id) || this.isIdBlacklisted('collection', id) || this.isIdBlacklisted('topic', id))) {
+      return true;
+    }
+    const text = [a.title, a.name, a.subtitle, a.conception, a.content, a.text, a.topic, item.title, item.name].filter(Boolean).join(' ');
+    if (text && this.isTextBlacklisted(text)) return true;
+    return false;
   }
 
   filterBlacklisted(data) {
     if (!this._blacklist.length || data === null || data === undefined) return data;
     if (Array.isArray(data)) {
       return data
-        .filter((item) => {
-          if (!item || typeof item !== 'object') return true;
-          const a = item.article || item;
-          const id = a.id != null ? String(a.id) : '';
-          if (id && (this.isIdBlacklisted('article', id) || this.isIdBlacklisted('post', id) || this.isIdBlacklisted('collection', id))) {
-            return false;
-          }
-          const text = [a.title, a.name, a.subtitle, a.conception, a.content, item.title, item.name].filter(Boolean).join(' ');
-          if (text && this.isTextBlacklisted(text)) return false;
-          return true;
-        })
+        .filter((item) => !this._isItemObjectBlacklisted(item))
         .map((item) => this.filterBlacklisted(item));
     }
     if (typeof data === 'object') {
+      if (this._isItemObjectBlacklisted(data)) return null;
       const out = {};
       for (const [k, v] of Object.entries(data)) {
         out[k] = typeof v === 'object' && v !== null ? this.filterBlacklisted(v) : v;
@@ -1022,22 +1744,52 @@ class Store {
     return info.changes > 0;
   }
 
+  isInviteActive(code) {
+    const row = this.db.prepare('SELECT enabled, expires_at FROM invite_codes WHERE code = ?').get(String(code || '').trim());
+    if (!row || !row.enabled) return false;
+    if (row.expires_at > 0 && row.expires_at < Date.now()) return false;
+    return true;
+  }
+
   consumeInvite(code) {
     const row = this.db.prepare('SELECT * FROM invite_codes WHERE code = ?').get(String(code || '').trim());
     if (!row || !row.enabled) return { ok: false, reason: 'invalid_code' };
     if (row.expires_at > 0 && row.expires_at < Date.now()) return { ok: false, reason: 'expired_code' };
     if (row.max_uses > 0 && row.used_count >= row.max_uses) return { ok: false, reason: 'quota_exceeded' };
     this.db.prepare('UPDATE invite_codes SET used_count = used_count + 1 WHERE code = ?').run(row.code);
-    return { ok: true, code: row.code, note: row.note };
+    return {
+      ok: true,
+      code: row.code,
+      note: row.note,
+      expiresAt: Number(row.expires_at || 0),
+      maxUses: Number(row.max_uses || 0),
+      usedCount: Number(row.used_count || 0) + 1,
+    };
   }
 
   // ---------- IP Bans ----------
+  _normalizeIp(ip) {
+    const raw = String(ip || '').trim().replace(/^::ffff:/i, '');
+    if (!raw) return '';
+    if (raw.includes(':')) {
+      try {
+        const u = new URL(`http://[${raw}]`);
+        return u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      } catch {
+        return raw.toLowerCase();
+      }
+    }
+    return raw;
+  }
+
   listIpBans() {
     return this.db.prepare('SELECT * FROM ip_bans ORDER BY created_at DESC').all();
   }
 
   isIpBanned(ip) {
-    const row = this.db.prepare('SELECT * FROM ip_bans WHERE ip = ?').get(String(ip || ''));
+    const clean = this._normalizeIp(ip);
+    if (!clean) return false;
+    const row = this.db.prepare('SELECT * FROM ip_bans WHERE ip = ?').get(clean);
     if (!row) return false;
     if (row.expires_at > 0 && row.expires_at < Date.now()) {
       this.db.prepare('DELETE FROM ip_bans WHERE ip = ?').run(row.ip);
@@ -1047,7 +1799,7 @@ class Store {
   }
 
   banIp(ip, reason = '', durationSec = 0) {
-    const clean = String(ip || '').trim();
+    const clean = this._normalizeIp(ip);
     if (!clean) throw new Error('invalid_ip');
     const exp = durationSec > 0 ? Date.now() + durationSec * 1000 : 0;
     this.db
@@ -1057,13 +1809,22 @@ class Store {
   }
 
   unbanIp(ip) {
-    const info = this.db.prepare('DELETE FROM ip_bans WHERE ip = ?').run(String(ip || '').trim());
+    const clean = this._normalizeIp(ip);
+    const info = this.db.prepare('DELETE FROM ip_bans WHERE ip = ?').run(clean);
     return info.changes > 0;
   }
 
   // ---------- Crawl Jobs ----------
   listCrawlJobs(limit = 50) {
     return this.db.prepare('SELECT id, job_type, target_id, label, status, total_items, done_items, failed_items, error_msg, created_at, updated_at FROM crawl_jobs ORDER BY id DESC LIMIT ?').all(limit);
+  }
+
+  nextPendingCrawlJob() {
+    return (
+      this.db
+        .prepare("SELECT * FROM crawl_jobs WHERE status IN ('running', 'queued') ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, id ASC LIMIT 1")
+        .get() || null
+    );
   }
 
   createCrawlJob({ jobType, targetId, label = '' }) {
@@ -1109,7 +1870,7 @@ class Store {
   }
 
   listAuditLogs(limit = 100) {
-    return this.db.prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?').all(Math.min(Number(limit || 100), 500));
+    return this.db.prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?').all(clampInt(limit, 100, 1, 500));
   }
 
   close() {
@@ -1117,4 +1878,16 @@ class Store {
   }
 }
 
-module.exports = { Store, EXPOSURE_PRESETS, DEFAULT_SETTINGS, tokenize, DB_FILE };
+module.exports = {
+  Store,
+  EXPOSURE_PRESETS,
+  DEFAULT_SETTINGS,
+  tokenize,
+  DB_FILE,
+  extractTagsList,
+  parseInlineSearchSyntax,
+  normalizeAdvancedSpec,
+  matchesGradeConstraint,
+  evaluateAdvancedFilter,
+  sortSearchHits,
+};

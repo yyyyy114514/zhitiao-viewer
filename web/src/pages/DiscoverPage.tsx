@@ -5,6 +5,7 @@ import { api } from '../lib/api';
 import { asText } from '../lib/safeText';
 import { filterAndRankByGrade, GRADE_META, normalizeGrade } from '../lib/gradeFilter';
 import { handleImgError, mediaThumbSrc } from '../lib/mediaUrl';
+import { parseZhitiaoTitle } from '../lib/quoteFormat';
 import { useInfiniteScroll } from '../lib/useInfiniteScroll';
 
 interface Props {
@@ -269,14 +270,90 @@ export const DiscoverPage: React.FC<Props> = ({
             const active = activeTarget?.kind === 'article' && activeTarget.id === String(art.id);
             const inBasket = isInBasket('article', String(art.id));
             const rawTitle = asText(art.title);
-            const isQuoteOnly = !art.coverPic && (curChannel.code === 'quote' || rawTitle.includes('|'));
+            const parsedTitle = parseZhitiaoTitle(rawTitle, {
+              coverPic: art.coverPic,
+              forceQuote: !art.coverPic && curChannel.code === 'quote' && !rawTitle.includes('｜'),
+            });
+            const isQuoteOnly = !art.coverPic && parsedTitle.isQuote;
             const palette = COVER_PALETTES[hashIdx(art.id)];
+
+            if (isQuoteOnly) {
+              const firstLine = parsedTitle.lines[0] || parsedTitle.inlineText;
+              const restLines = parsedTitle.lines.slice(1).join('\n');
+              return (
+                <div
+                  key={`${art.id}-${idx}`}
+                  onMouseEnter={() => api.prefetchTarget({ kind: 'article', id: String(art.id) })}
+                  onTouchStart={() => api.prefetchTarget({ kind: 'article', id: String(art.id) })}
+                  onClick={() =>
+                    onOpenTarget({
+                      kind: 'article',
+                      id: String(art.id),
+                      title: parsedTitle.inlineText,
+                      subtitle: art.subtitle,
+                      coverPic: art.coverPic,
+                    })
+                  }
+                  className={`bg-white rounded-2xl overflow-hidden border flex flex-col cursor-pointer group transition ${
+                    active ? 'border-[#C3241E] ring-1 ring-[#C3241E]/25' : 'border-[#EBE8E0] hover:border-[#D5CFC0] hover:shadow-xs'
+                  }`}
+                >
+                  <div className="flex-1 p-3.5 sm:p-4 flex flex-col justify-between bg-gradient-to-b from-[#FCFBF7] via-white to-white relative overflow-hidden">
+                    <span
+                      aria-hidden="true"
+                      className="font-serif-zt text-4xl leading-none text-[#C3241E]/18 select-none absolute top-1.5 left-2.5 pointer-events-none"
+                    >
+                      “
+                    </span>
+                    <div className="relative z-10 pt-3.5 space-y-2">
+                      <p className="font-serif-zt font-bold text-[14px] leading-snug text-[#1F1E1B] group-hover:text-[#C3241E] transition line-clamp-3">
+                        {firstLine}
+                      </p>
+                      {restLines && (
+                        <p className="font-serif-zt text-[12.5px] leading-relaxed text-[#524E46] whitespace-pre-line line-clamp-5">
+                          {restLines}
+                        </p>
+                      )}
+                    </div>
+                    <p className="relative z-10 mt-4 text-right font-serif-zt text-[11px] text-[#8B7E6A] truncate">
+                      —— {asText(art.author, '纸条金句')}
+                    </p>
+                  </div>
+
+                  <div className="px-3.5 py-2.5 border-t border-[#F4F1EA] flex items-center justify-between gap-1.5 text-[11px] text-[#9A968C] bg-[#FDFCFA]">
+                    <span className="flex items-center gap-0.5 min-w-0 truncate">
+                      <Star className="w-3 h-3 text-[#D3AF66] shrink-0" />
+                      <span className="truncate">{fmtCount(art.concernCount || art.readCount) || '金句'}</span>
+                    </span>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleBasket({
+                          kind: 'article',
+                          id: String(art.id),
+                          title: parsedTitle.inlineText,
+                          subtitle: art.subtitle,
+                          coverPic: art.coverPic,
+                        });
+                      }}
+                      className={`p-1 rounded-full cursor-pointer shrink-0 ${
+                        inBasket ? 'bg-[#1F1E1B] text-[#D3AF66]' : 'bg-[#F2F0EA] text-[#666] hover:bg-[#FCEAEA] hover:text-[#C3241E]'
+                      }`}
+                      title="加入下载篮"
+                    >
+                      {inBasket ? <Check className="w-3 h-3" /> : <Plus className="w-3 h-3" />}
+                    </button>
+                  </div>
+                </div>
+              );
+            }
+
             return (
               <div
                 key={`${art.id}-${idx}`}
                 onMouseEnter={() => api.prefetchTarget({ kind: 'article', id: String(art.id) })}
                 onTouchStart={() => api.prefetchTarget({ kind: 'article', id: String(art.id) })}
-                onClick={() => onOpenTarget({ kind: 'article', id: String(art.id), title: rawTitle.replace(/\|/g, ' '), subtitle: art.subtitle, coverPic: art.coverPic })}
+                onClick={() => onOpenTarget({ kind: 'article', id: String(art.id), title: parsedTitle.inlineText, subtitle: art.subtitle, coverPic: art.coverPic })}
                 className={`bg-white rounded-2xl overflow-hidden border flex flex-col cursor-pointer group transition ${
                   active ? 'border-[#C3241E] ring-1 ring-[#C3241E]/25' : 'border-[#EBE8E0] hover:border-[#D5CFC0] hover:shadow-xs'
                 }`}
@@ -296,17 +373,6 @@ export const DiscoverPage: React.FC<Props> = ({
                       <span className="absolute top-2 right-2 px-1.5 py-0.5 rounded bg-black/55 text-[#F4D996] text-[10px] font-bold whitespace-nowrap">VIP</span>
                     )}
                   </div>
-                ) : isQuoteOnly ? (
-                  <div className="aspect-[4/3] bg-gradient-to-br from-[#FAF6EE] via-[#F7F1E3] to-[#EFE5D1] p-3.5 flex flex-col justify-between relative overflow-hidden border-b border-[#EFE6D4]">
-                    <span className="font-serif-zt text-3xl leading-none text-[#C3241E]/25 select-none">“</span>
-                    <p className="font-serif-zt text-[12px] font-bold leading-relaxed text-[#2C241B] line-clamp-3 whitespace-pre-line -mt-2">
-                      {rawTitle.replace(/\|/g, '\n')}
-                    </p>
-                    <div className="flex items-center justify-between text-[10px] text-[#8B7E6A]">
-                      <span className="truncate">—— {asText(art.author, '纸条金句')}</span>
-                      <span className="px-1.5 py-0.5 rounded bg-[#C3241E]/10 text-[#C3241E] font-serif-zt font-bold shrink-0">句</span>
-                    </div>
-                  </div>
                 ) : (
                   <div className={`aspect-[4/3] bg-gradient-to-br ${palette.bg} p-3.5 flex flex-col justify-between relative overflow-hidden text-white`}>
                     <div className="flex items-center justify-between">
@@ -316,7 +382,7 @@ export const DiscoverPage: React.FC<Props> = ({
                       </span>
                     </div>
                     <p className="font-serif-zt font-bold text-[13px] leading-snug line-clamp-2 drop-shadow-xs">
-                      {rawTitle.replace(/\|/g, ' ')}
+                      {parsedTitle.inlineText}
                     </p>
                     <span className={`text-[10px] truncate ${palette.accent}`}>
                       {asText(art.author, '纸条编辑部精选')}
@@ -325,8 +391,8 @@ export const DiscoverPage: React.FC<Props> = ({
                 )}
 
                 <div className="p-3 flex-1 flex flex-col">
-                  <h3 className={`font-serif-zt font-bold text-[13px] leading-snug text-[#1F1E1B] line-clamp-2 group-hover:text-[#C3241E] transition ${isQuoteOnly ? 'whitespace-pre-line' : ''}`}>
-                    {rawTitle.replace(/\|/g, ' ')}
+                  <h3 className="font-serif-zt font-bold text-[13px] leading-snug text-[#1F1E1B] line-clamp-2 group-hover:text-[#C3241E] transition">
+                    {parsedTitle.inlineText}
                   </h3>
                   {asText(art.subtitle) && (
                     <p className="mt-1 text-[11px] text-[#76736B] line-clamp-2 leading-relaxed">{asText(art.subtitle)}</p>
@@ -339,7 +405,7 @@ export const DiscoverPage: React.FC<Props> = ({
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
-                        onToggleBasket({ kind: 'article', id: String(art.id), title: rawTitle.replace(/\|/g, ' '), subtitle: art.subtitle, coverPic: art.coverPic });
+                        onToggleBasket({ kind: 'article', id: String(art.id), title: parsedTitle.inlineText, subtitle: art.subtitle, coverPic: art.coverPic });
                       }}
                       className={`p-1 rounded-full cursor-pointer shrink-0 ${
                         inBasket ? 'bg-[#1F1E1B] text-[#D3AF66]' : 'bg-[#F2F0EA] text-[#666] hover:bg-[#FCEAEA] hover:text-[#C3241E]'

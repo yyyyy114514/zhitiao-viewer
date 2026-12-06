@@ -1,4 +1,4 @@
-import type { BasketItem, ContentKind, ExcerptItem, HistoryItem, ReaderPrefs } from '../types';
+import type { BasketItem, ContentKind, ExcerptItem, HistoryItem, ReaderPrefs, SavedSearchPreset } from '../types';
 
 const KEYS = {
   bookmarks: 'zt_local_bookmarks_v1',
@@ -7,6 +7,8 @@ const KEYS = {
   basket: 'zt_local_basket_v1',
   prefs: 'zt_local_prefs_v1',
   recentSearches: 'zt_recent_searches_v1',
+  searchPresets: 'zt_search_presets_v1',
+  onboardingDone: 'zt_onboarding_v1_done',
 };
 
 function readJson<T>(key: string, fallback: T): T {
@@ -32,6 +34,13 @@ export const DEFAULT_PREFS: ReaderPrefs = {
   feedWidth: 440,
   splitCollapsed: false,
   navCollapsed: false,
+  navAutoHide: false,
+  navAutoHideSec: 1.5,
+  basketPeekSec: 1.5,
+  basketBallSide: 'right',
+  basketBallYRatio: 0.76,
+  basketBallHidden: false,
+  basketFormats: ['pdf', 'md', 'html'],
   fontFamily: 'system',
   showNotes: true,
 };
@@ -127,6 +136,49 @@ export function clearRecentSearches(): string[] {
   return [];
 }
 
+// Saved Advanced Search Presets
+export function loadSearchPresets(): SavedSearchPreset[] {
+  return readJson<SavedSearchPreset[]>(KEYS.searchPresets, []);
+}
+export function saveSearchPreset(name: string, params: SavedSearchPreset['params']): SavedSearchPreset[] {
+  const cleanName = name.trim().slice(0, 32);
+  if (!cleanName) return loadSearchPresets();
+  const preset: SavedSearchPreset = {
+    id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    name: cleanName,
+    params,
+    createdAt: Date.now(),
+  };
+  const next = [preset, ...loadSearchPresets().filter((p) => p.name !== cleanName)].slice(0, 20);
+  writeJson(KEYS.searchPresets, next);
+  return next;
+}
+export function deleteSearchPreset(id: string): SavedSearchPreset[] {
+  const next = loadSearchPresets().filter((p) => p.id !== id);
+  writeJson(KEYS.searchPresets, next);
+  return next;
+}
+
 export function makeItemKey(kind: ContentKind, id: string) {
   return `${kind}:${id}`;
+}
+
+export function hasCompletedOnboarding(): boolean {
+  try {
+    return localStorage.getItem(KEYS.onboardingDone) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function markOnboardingCompleted() {
+  try {
+    localStorage.setItem(KEYS.onboardingDone, '1');
+  } catch {}
+}
+
+export function resetOnboardingCompleted() {
+  try {
+    localStorage.removeItem(KEYS.onboardingDone);
+  } catch {}
 }

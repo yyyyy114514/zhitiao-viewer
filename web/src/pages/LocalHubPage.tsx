@@ -1,8 +1,40 @@
 import React, { useEffect, useState } from 'react';
 import { Star, Quote, History, Database, Trash2, Download, Sparkles, Cloud, Wand2, Loader2 } from 'lucide-react';
 import type { BasketItem, ExcerptItem, ExposureMap, HistoryItem, ReaderTarget } from '../types';
-import { exportExcerptsMarkdown } from '../lib/clientExport';
+import { exportExcerptsMarkdown, saveFilename, triggerDownload } from '../lib/clientExport';
+import { formatQuoteMultiline, formatZhitiaoInlineTitle } from '../lib/quoteFormat';
+import { handleImgError, mediaSrc } from '../lib/mediaUrl';
 import { api } from '../lib/api';
+
+function extractAiImageUrls(payload: any): string[] {
+  const found: string[] = [];
+  const visit = (node: any, depth = 0) => {
+    if (!node || depth > 5) return;
+    if (typeof node === 'string') {
+      const s = node.trim();
+      if (/^https?:\/\/\S+/i.test(s) && (/\.(png|jpe?g|webp|gif)(\?|$)/i.test(s) || /zuowenzhitiao\.com|cdn|image|img/i.test(s))) {
+        found.push(s);
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      node.forEach((it) => visit(it, depth + 1));
+      return;
+    }
+    if (typeof node === 'object') {
+      for (const key of ['picUrl', 'imageUrl', 'imgUrl', 'url', 'picPath', 'image', 'img']) {
+        if (typeof node[key] === 'string' && /^https?:\/\/\S+/i.test(node[key].trim())) {
+          found.push(node[key].trim());
+        }
+      }
+      for (const val of Object.values(node)) {
+        if (val && typeof val === 'object') visit(val, depth + 1);
+      }
+    }
+  };
+  visit(payload);
+  return [...new Set(found)];
+}
 
 interface Props {
   exposure: ExposureMap;
@@ -100,17 +132,20 @@ export const LocalHubPage: React.FC<Props> = ({
               还没有本地收藏，阅读文章时点击底部「收藏」即可保存在当前浏览器。
             </div>
           ) : (
-            bookmarks.map((b) => (
-              <div key={`${b.kind}:${b.id}`} className="bg-white rounded-2xl p-3.5 border border-[#EBE8E0] flex items-center gap-3">
-                <div className="flex-1 min-w-0 cursor-pointer" onClick={() => onOpenTarget({ kind: b.kind, id: b.id, title: b.title })}>
-                  <p className="font-serif-zt font-bold text-sm truncate">{b.title}</p>
-                  {b.subtitle && <p className="text-xs text-[#76736B] truncate mt-0.5">{b.subtitle}</p>}
+            bookmarks.map((b) => {
+              const cleanTitle = formatZhitiaoInlineTitle(b.title, { coverPic: b.coverPic });
+              return (
+                <div key={`${b.kind}:${b.id}`} className="bg-white rounded-2xl p-3.5 border border-[#EBE8E0] flex items-center gap-3">
+                  <div className="flex-1 min-w-0 cursor-pointer" onClick={() => onOpenTarget({ kind: b.kind, id: b.id, title: cleanTitle })}>
+                    <p className="font-serif-zt font-bold text-sm truncate">{cleanTitle}</p>
+                    {b.subtitle && <p className="text-xs text-[#76736B] truncate mt-0.5">{b.subtitle}</p>}
+                  </div>
+                  <button onClick={() => onRemoveBookmark(b)} className="p-1.5 text-[#9A968C] hover:text-[#C3241E] cursor-pointer">
+                    <Trash2 className="w-4 h-4" />
+                  </button>
                 </div>
-                <button onClick={() => onRemoveBookmark(b)} className="p-1.5 text-[#9A968C] hover:text-[#C3241E] cursor-pointer">
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
-            ))
+              );
+            })
           )
         )}
 
@@ -131,27 +166,31 @@ export const LocalHubPage: React.FC<Props> = ({
                 阅读正文时用鼠标/手指选中任意金句，即可一键「收入摘抄本」或「生成高清海报」。
               </div>
             ) : (
-              excerpts.map((ex) => (
-                <div key={ex.id} className="bg-white rounded-2xl p-4 border border-[#EBE8E0] space-y-2.5">
-                  <p className="font-serif-zt text-sm leading-relaxed text-[#1F1E1B] border-l-3 border-[#D3AF66] pl-3">
-                    {ex.text}
-                  </p>
-                  <div className="flex items-center justify-between text-xs text-[#8C887E]">
-                    <span className="truncate">—— 《{ex.sourceTitle}》</span>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        onClick={() => onOpenPoster(ex.text, ex.sourceTitle, ex.sourceAuthor)}
-                        className="text-[#C3241E] hover:underline flex items-center gap-1 cursor-pointer"
-                      >
-                        <Sparkles className="w-3.5 h-3.5" /> 海报
-                      </button>
-                      <button onClick={() => onRemoveExcerpt(ex.id)} className="text-[#9A968C] hover:text-[#C3241E] cursor-pointer">
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+              excerpts.map((ex) => {
+                const cleanQuote = formatQuoteMultiline(ex.text);
+                const cleanSource = formatZhitiaoInlineTitle(ex.sourceTitle);
+                return (
+                  <div key={ex.id} className="bg-white rounded-2xl p-4 border border-[#EBE8E0] space-y-2.5">
+                    <p className="font-serif-zt text-sm leading-relaxed text-[#1F1E1B] border-l-3 border-[#D3AF66] pl-3 whitespace-pre-line">
+                      {cleanQuote}
+                    </p>
+                    <div className="flex items-center justify-between text-xs text-[#8C887E]">
+                      <span className="truncate">—— 《{cleanSource}》</span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          onClick={() => onOpenPoster(cleanQuote, cleanSource, ex.sourceAuthor)}
+                          className="text-[#C3241E] hover:underline flex items-center gap-1 cursor-pointer"
+                        >
+                          <Sparkles className="w-3.5 h-3.5" /> 海报
+                        </button>
+                        <button onClick={() => onRemoveExcerpt(ex.id)} className="text-[#9A968C] hover:text-[#C3241E] cursor-pointer">
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))
+                );
+              })
             )}
           </>
         )}
@@ -168,21 +207,24 @@ export const LocalHubPage: React.FC<Props> = ({
             {history.length === 0 ? (
               <div className="bg-white rounded-2xl p-10 text-center text-sm text-[#8C887E] border border-[#EBE8E0]">暂无阅读记录</div>
             ) : (
-              history.map((h) => (
-                <div
-                  key={`${h.kind}:${h.id}`}
-                  onClick={() => onOpenTarget({ kind: h.kind, id: h.id, title: h.title })}
-                  className="bg-white rounded-2xl p-3.5 border border-[#EBE8E0] hover:border-[#C3241E]/40 cursor-pointer flex items-center justify-between gap-3"
-                >
-                  <div className="min-w-0">
-                    <p className="font-serif-zt font-bold text-sm truncate">{h.title}</p>
-                    <p className="text-[11px] text-[#9A968C] mt-0.5">{new Date(h.viewedAt).toLocaleString()}</p>
+              history.map((h) => {
+                const cleanTitle = formatZhitiaoInlineTitle(h.title, { coverPic: h.coverPic });
+                return (
+                  <div
+                    key={`${h.kind}:${h.id}`}
+                    onClick={() => onOpenTarget({ kind: h.kind, id: h.id, title: cleanTitle })}
+                    className="bg-white rounded-2xl p-3.5 border border-[#EBE8E0] hover:border-[#C3241E]/40 cursor-pointer flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-serif-zt font-bold text-sm truncate">{cleanTitle}</p>
+                      <p className="text-[11px] text-[#9A968C] mt-0.5">{new Date(h.viewedAt).toLocaleString()}</p>
+                    </div>
+                    <span className="text-[10px] px-2 py-0.5 rounded bg-[#F2F0EA] text-[#6E6B64] shrink-0 whitespace-nowrap">
+                      {h.kind === 'post' ? '练笔' : h.kind === 'topic' ? '作文题' : '文章'}
+                    </span>
                   </div>
-                  <span className="text-[10px] px-2 py-0.5 rounded bg-[#F2F0EA] text-[#6E6B64] shrink-0 whitespace-nowrap">
-                    {h.kind === 'post' ? '练笔' : h.kind === 'topic' ? '作文题' : '文章'}
-                  </span>
-                </div>
-              ))
+                );
+              })
             )}
           </>
         )}
@@ -193,19 +235,22 @@ export const LocalHubPage: React.FC<Props> = ({
           ) : (
             <div className="space-y-2.5">
               <p className="text-xs text-[#76736B]">以下文章已持久化保存在服务器 SQLite 归档库中，阅读与下载 0 延迟且不消耗任何上游请求：</p>
-              {archived.map((h: any) => (
-                <div
-                  key={h.doc_key}
-                  onClick={() => onOpenTarget({ kind: h.kind, id: String(h.item_id), title: h.title, subtitle: h.subtitle })}
-                  className="bg-white rounded-2xl p-3.5 border border-[#EBE8E0] hover:border-emerald-500/50 cursor-pointer"
-                >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="shrink-0 whitespace-nowrap text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200/60 font-medium">已归档</span>
-                    <p className="flex-1 min-w-0 font-serif-zt font-bold text-sm truncate">{h.title}</p>
+              {archived.map((h: any) => {
+                const cleanTitle = formatZhitiaoInlineTitle(h.title, { coverPic: h.cover_pic });
+                return (
+                  <div
+                    key={h.doc_key}
+                    onClick={() => onOpenTarget({ kind: h.kind, id: String(h.item_id), title: cleanTitle, subtitle: h.subtitle })}
+                    className="bg-white rounded-2xl p-3.5 border border-[#EBE8E0] hover:border-emerald-500/50 cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="shrink-0 whitespace-nowrap text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200/60 font-medium">已归档</span>
+                      <p className="flex-1 min-w-0 font-serif-zt font-bold text-sm truncate">{cleanTitle}</p>
+                    </div>
+                    {h.snippet && <p className="text-xs text-[#76736B] mt-1 line-clamp-2">{h.snippet}</p>}
                   </div>
-                  {h.snippet && <p className="text-xs text-[#76736B] mt-1 line-clamp-2">{h.snippet}</p>}
-                </div>
-              ))}
+                );
+              })}
             </div>
           )
         )}
@@ -218,13 +263,14 @@ export const LocalHubPage: React.FC<Props> = ({
               {cloudFavs.map((row: any, i: number) => {
                 const a = row.article || row;
                 if (!a?.id) return null;
+                const cleanTitle = formatZhitiaoInlineTitle(a.title, { coverPic: a.coverPic });
                 return (
                   <div
                     key={a.id || i}
-                    onClick={() => onOpenTarget({ kind: 'article', id: String(a.id), title: a.title, subtitle: a.subtitle })}
+                    onClick={() => onOpenTarget({ kind: 'article', id: String(a.id), title: cleanTitle, subtitle: a.subtitle })}
                     className="bg-white rounded-2xl p-3.5 border border-[#EBE8E0] cursor-pointer"
                   >
-                    <p className="font-serif-zt font-bold text-sm">{a.title}</p>
+                    <p className="font-serif-zt font-bold text-sm">{cleanTitle}</p>
                     {a.subtitle && <p className="text-xs text-[#76736B] mt-0.5">{a.subtitle}</p>}
                   </div>
                 );
@@ -247,9 +293,60 @@ export const LocalHubPage: React.FC<Props> = ({
                 {loading ? '生成中...' : '生成'}
               </button>
             </form>
-            {aiResult && (
-              <pre className="text-xs bg-[#F7F6F2] p-3 rounded-xl overflow-x-auto">{JSON.stringify(aiResult, null, 2)}</pre>
-            )}
+            {aiResult && (() => {
+              const imgUrls = extractAiImageUrls(aiResult);
+              const errMsg = typeof aiResult?.error === 'string' ? aiResult.error : '';
+              return (
+                <div className="space-y-3">
+                  {errMsg ? (
+                    <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-[#C3241E]">
+                      生成失败：{errMsg}
+                    </div>
+                  ) : imgUrls.length > 0 ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {imgUrls.map((rawUrl, idx) => {
+                        const proxied = mediaSrc(rawUrl);
+                        return (
+                          <div key={rawUrl} className="rounded-xl overflow-hidden border border-[#EBE8E0] bg-[#FAF9F6]">
+                            <img
+                              src={proxied}
+                              onError={(e) => handleImgError(e, rawUrl)}
+                              referrerPolicy="no-referrer"
+                              alt={aiPrompt || `AI 配图 ${idx + 1}`}
+                              className="w-full max-h-96 object-contain bg-[#F7F6F2]"
+                            />
+                            <div className="px-3 py-2 flex items-center justify-between gap-2 border-t border-[#EBE8E0]">
+                              <span className="text-[11px] text-[#76736B] truncate">AI 配图 #{idx + 1}</span>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  try {
+                                    const r = await fetch(proxied, { credentials: 'same-origin' });
+                                    if (!r.ok) throw new Error('fetch_failed');
+                                    const blob = await r.blob();
+                                    const ext = blob.type.includes('png') ? 'png' : blob.type.includes('webp') ? 'webp' : 'jpg';
+                                    triggerDownload(blob, saveFilename(aiPrompt || `ai_image_${idx + 1}`, ext), blob.type || 'image/jpeg');
+                                  } catch {
+                                    window.open(proxied, '_blank', 'noopener,noreferrer');
+                                  }
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-[#FCEAEA] hover:bg-[#F7D4D3] text-[#C3241E] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer shrink-0"
+                              >
+                                <Download className="w-3 h-3" /> 保存图片
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="p-3 rounded-xl bg-[#F7F6F2] text-xs text-[#76736B]">
+                      未返回可预览的图片地址，请调整描述后重试。
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         )}
       </div>

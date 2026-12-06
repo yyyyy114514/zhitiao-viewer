@@ -37,29 +37,64 @@ function isPreCompressed(name) {
   return /\.(jpg|jpeg|png|webp|gif|mp3|m4a|mp4|zip|gz|pdf)$/i.test(name);
 }
 
+function sanitizeZipEntryName(rawName) {
+  const parts = String(rawName || 'file')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/\\/g, '/')
+    .replace(/^[A-Za-z]:+/, '')
+    .split('/')
+    .filter((seg) => seg && seg !== '.' && seg !== '..');
+  return parts.join('/') || 'file';
+}
+
 /**
  * Build a ZIP archive Buffer from an array of { name: string, data: Buffer | string }.
  */
 function buildZip(entries) {
+  if (!Array.isArray(entries)) {
+    const err = new Error('invalid_zip_entries');
+    err.code = 'ZIP_LIMIT_EXCEEDED';
+    throw err;
+  }
+  if (entries.length > 0xffff) {
+    const err = new Error(`zip_too_many_entries:${entries.length}`);
+    err.code = 'ZIP_LIMIT_EXCEEDED';
+    throw err;
+  }
   const localParts = [];
   const centralParts = [];
   let offset = 0;
   const dt = dosDateTime();
 
   for (const item of entries) {
-    const cleanName = String(item.name || 'file').replace(/^[/\\]+/, '').replace(/\\/g, '/');
+    const cleanName = sanitizeZipEntryName(item.name);
     const nameBuf = Buffer.from(cleanName, 'utf8');
+    if (nameBuf.length > 0xffff) {
+      const err = new Error('zip_filename_too_long');
+      err.code = 'ZIP_LIMIT_EXCEEDED';
+      throw err;
+    }
     const rawBuf = Buffer.isBuffer(item.data) ? item.data : Buffer.from(String(item.data || ''), 'utf8');
+    if (rawBuf.length > 0xffffffff) {
+      const err = new Error('zip_entry_too_large');
+      err.code = 'ZIP_LIMIT_EXCEEDED';
+      throw err;
+    }
     const checksum = crc32(rawBuf);
 
     let compBuf = rawBuf;
     let method = 0; // Store
     if (rawBuf.length > 64 && !isPreCompressed(cleanName)) {
-      const deflated = zlib.deflateRawSync(rawBuf, { level: 6 });
+      const deflated = zlib.deflateRawSync(rawBuf, { level: 4 });
       if (deflated.length < rawBuf.length) {
         compBuf = deflated;
         method = 8; // Deflate
       }
+    }
+    if (offset > 0xffffffff || offset + 30 + nameBuf.length + compBuf.length > 0xffffffff) {
+      const err = new Error('zip_size_overflow');
+      err.code = 'ZIP_LIMIT_EXCEEDED';
+      throw err;
     }
 
     // Local File Header (30 bytes + filename)
@@ -103,6 +138,11 @@ function buildZip(entries) {
   }
 
   const centralBuf = Buffer.concat(centralParts);
+  if (centralBuf.length > 0xffffffff || offset > 0xffffffff) {
+    const err = new Error('zip_size_overflow');
+    err.code = 'ZIP_LIMIT_EXCEEDED';
+    throw err;
+  }
   const eocd = Buffer.alloc(22);
   eocd.writeUInt32LE(0x06054b50, 0);
   eocd.writeUInt16LE(0, 4);
@@ -116,4 +156,39 @@ function buildZip(entries) {
   return Buffer.concat([...localParts, centralBuf, eocd]);
 }
 
-module.exports = { buildZip, crc32 };
+function readZipEntries(zipBuf) {
+  let eocdPos = -1;
+  const minPos = Math.max(0, zipBuf.length - 65557);
+  for (let i = zipBuf.length - 22; i >= minPos; i--) {
+    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+      eocdPos = i;
+      break;
+    }
+  }
+  if (eocdPos < 0) throw new Error('invalid_zip_eocd');
+  const count = zipBuf.readUInt16LE(eocdPos + 10);
+  const cdOffset = zipBuf.readUInt32LE(eocdPos + 16);
+  const out = [];
+  let pos = cdOffset;
+  for (let i = 0; i < count; i++) {
+    if (zipBuf.readUInt32LE(pos) !== 0x02014b50) throw new Error('invalid_zip_cdh');
+    const method = zipBuf.readUInt16LE(pos + 10);
+    const compSize = zipBuf.readUInt32LE(pos + 20);
+    const nameLen = zipBuf.readUInt16LE(pos + 28);
+    const extraLen = zipBuf.readUInt16LE(pos + 30);
+    const commentLen = zipBuf.readUInt16LE(pos + 32);
+    const lfhOffset = zipBuf.readUInt32LE(pos + 42);
+    const name = zipBuf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
+    pos += 46 + nameLen + extraLen + commentLen;
+
+    const lfhNameLen = zipBuf.readUInt16LE(lfhOffset + 26);
+    const lfhExtraLen = zipBuf.readUInt16LE(lfhOffset + 28);
+    const dataStart = lfhOffset + 30 + lfhNameLen + lfhExtraLen;
+    const rawSlice = zipBuf.subarray(dataStart, dataStart + compSize);
+    const data = method === 8 ? zlib.inflateRawSync(rawSlice) : Buffer.from(rawSlice);
+    out.push({ name, data });
+  }
+  return out;
+}
+
+module.exports = { buildZip, readZipEntries, sanitizeZipEntryName, crc32 };

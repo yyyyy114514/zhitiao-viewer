@@ -42,6 +42,18 @@ const SLICE_PREFIX = 'https://zt-font-v2.local/slice/';
 
 const materializedCss = new Map<string, string>();
 const injectedBlobUrls = new Map<string, string[]>();
+const activeFontPromises = new Map<string, Promise<{ ok: boolean; status: 'ready' | 'cached' | 'not_downloaded'; message: string }>>();
+
+function hashSliceUrl(url: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < url.length; i++) {
+    const c = url.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ c, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
 
 export const CLOUD_FONTS: CloudFontSpec[] = [
   {
@@ -223,22 +235,81 @@ async function fetchWithTimeout(url: string, timeoutMs = 8000): Promise<Response
   }
 }
 
-function normalizeCssUrls(css: string, baseUrl: string): { css: string; fontUrls: string[] } {
+const ALLOWED_FONT_FACE_PROPS = new Set([
+  'font-family',
+  'font-style',
+  'font-weight',
+  'font-display',
+  'unicode-range',
+  'src',
+]);
+
+async function hasValidFontMagic(blob: Blob): Promise<boolean> {
+  if (!blob || blob.size < 4) return false;
+  try {
+    const ab = await blob.slice(0, 4).arrayBuffer();
+    const b = new Uint8Array(ab);
+    const sig = String.fromCharCode(b[0], b[1], b[2], b[3]);
+    // Accept WOFF2 ('wOF2'), WOFF ('wOFF'), OpenType ('OTTO'), TrueType (0x00010000 / 'true')
+    if (sig === 'wOF2' || sig === 'wOFF' || sig === 'OTTO' || sig === 'true') return true;
+    if (b[0] === 0x00 && b[1] === 0x01 && b[2] === 0x00 && b[3] === 0x00) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeFontFaceBlocks(rawCss: string, { baseUrl = '', allowBlobUrls = false }: { baseUrl?: string; allowBlobUrls?: boolean } = {}): { css: string; fontUrls: string[] } {
   const urls: string[] = [];
-  const fixed = css
-    .replace(/font-display\s*:\s*[a-z]+\s*;?/gi, 'font-display: block;')
-    .replace(/url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi, (full, _q, rel) => {
-      const clean = String(rel || '').trim();
-      if (!clean || clean.startsWith('data:') || clean.startsWith('blob:')) return full;
-      try {
-        const abs = new URL(clean, baseUrl).href;
-        if (/\.(woff2?|ttf|otf)(\?|$)/i.test(abs)) urls.push(abs);
-        return `url('${abs}')`;
-      } catch {
-        return full;
+  const safeBlocks: string[] = [];
+  const noComments = String(rawCss || '').replace(/\/\*[\s\S]*?\*\//g, '');
+  const blockRe = /@font-face\s*\{([^{}]*)\}/gi;
+  let m: RegExpExecArray | null;
+  while ((m = blockRe.exec(noComments))) {
+    const body = m[1] || '';
+    const safeDecls: string[] = [];
+    let hasDisplay = false;
+    for (const rawDecl of body.split(';')) {
+      const idx = rawDecl.indexOf(':');
+      if (idx <= 0) continue;
+      const prop = rawDecl.slice(0, idx).trim().toLowerCase();
+      let val = rawDecl.slice(idx + 1).trim();
+      if (!ALLOWED_FONT_FACE_PROPS.has(prop) || !val) continue;
+      if (/expression\s*\(|@import|javascript:|<\/style/i.test(val)) continue;
+      if (prop === 'font-display') {
+        val = 'block';
+        hasDisplay = true;
+      } else if (prop === 'src') {
+        val = val.replace(/url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi, (full, _q, rel) => {
+          const clean = String(rel || '').trim();
+          if (!clean) return '';
+          if (allowBlobUrls && clean.startsWith('blob:')) return `url('${clean}')`;
+          if (clean.startsWith('data:') || clean.startsWith('blob:')) return '';
+          if (!baseUrl) return '';
+          try {
+            const u = new URL(clean, baseUrl);
+            if (u.protocol !== 'https:') return '';
+            const abs = u.href;
+            if (/\.(woff2?|ttf|otf)(\?|$)/i.test(abs)) urls.push(abs);
+            return `url('${abs}')`;
+          } catch {
+            return '';
+          }
+        });
+        if (!val.includes('url(')) continue;
       }
-    });
-  return { css: fixed, fontUrls: [...new Set(urls)] };
+      safeDecls.push(`${prop}: ${val}`);
+    }
+    if (!hasDisplay) safeDecls.push('font-display: block');
+    if (safeDecls.some((d) => d.startsWith('src:'))) {
+      safeBlocks.push(`@font-face { ${safeDecls.join('; ')}; }`);
+    }
+  }
+  return { css: safeBlocks.join('\n'), fontUrls: [...new Set(urls)] };
+}
+
+function normalizeCssUrls(css: string, baseUrl: string): { css: string; fontUrls: string[] } {
+  return sanitizeFontFaceBlocks(css, { baseUrl, allowBlobUrls: false });
 }
 
 function buildMirrorUrlsForSlice(url: string): string[] {
@@ -262,6 +333,19 @@ function buildMirrorUrlsForSlice(url: string): string[] {
   return [...new Set(out)];
 }
 
+async function fetchSliceBlobWithTimeout(url: string, timeoutMs = 12000): Promise<{ ok: boolean; status: number; blob: Blob | null }> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { mode: 'cors', credentials: 'omit', signal: ctrl.signal });
+    if (!res.ok) return { ok: false, status: res.status, blob: null };
+    const blob = await res.blob();
+    return { ok: true, status: res.status, blob };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function fetchSliceBlobWithFallback(url: string): Promise<{ blob: Blob | null; notFound: boolean }> {
   const mirrors = buildMirrorUrlsForSlice(url);
   let saw404Count = 0;
@@ -269,10 +353,9 @@ async function fetchSliceBlobWithFallback(url: string): Promise<{ blob: Blob | n
   for (const mUrl of mirrors) {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const res = await fetchWithTimeout(mUrl, 9000);
-        if (res.ok) {
-          const blob = await res.blob();
-          if (blob.size > 0) return { blob, notFound: false };
+        const res = await fetchSliceBlobWithTimeout(mUrl, 12000);
+        if (res.ok && res.blob && res.blob.size > 0 && (await hasValidFontMagic(res.blob))) {
+          return { blob: res.blob, notFound: false };
         } else if (res.status === 404) {
           saw404Count++;
           break; // Try next mirror instead of retrying 404 on same host
@@ -296,7 +379,8 @@ function injectFontStyle(fontId: string, cssText: string) {
     styleEl.id = elId;
     document.head.appendChild(styleEl);
   }
-  styleEl.textContent = cssText;
+  const { css: safeCss } = sanitizeFontFaceBlocks(cssText, { allowBlobUrls: true });
+  styleEl.textContent = safeCss;
 }
 
 export async function getCachedFontsMap(): Promise<Record<string, CachedFontMeta>> {
@@ -385,7 +469,7 @@ export async function downloadCloudFont(
     while (cursor < total) {
       const idx = cursor++;
       const sliceUrl = urls[idx];
-      const cacheKey = `${SLICE_PREFIX}${spec.id}/${idx}.woff2`;
+      const cacheKey = `${SLICE_PREFIX}${spec.id}/${hashSliceUrl(sliceUrl)}.woff2`;
 
       const existing = await cache.match(cacheKey).catch(() => undefined);
       if (existing) {
@@ -488,75 +572,106 @@ export async function activateCachedCloudFont(
     return { ok: true, status: 'ready', message: '正在使用系统默认字体' };
   }
 
-  let finalCss = materializedCss.get(spec.id) || '';
+  const inflight = activeFontPromises.get(spec.id);
+  if (inflight) return inflight;
 
-  if (!finalCss) {
-    const cache = await openFontCache();
-    if (!cache) {
-      return { ok: false, status: 'not_downloaded', message: '本机缓存不可用，保持系统默认字体' };
+  const task = (async (): Promise<{ ok: boolean; status: 'ready' | 'cached' | 'not_downloaded'; message: string }> => {
+    let finalCss = materializedCss.get(spec.id) || '';
+
+    if (!finalCss) {
+      const cache = await openFontCache();
+      if (!cache) {
+        return { ok: false, status: 'not_downloaded', message: '本机缓存不可用，保持系统默认字体' };
+      }
+      const manResp = await cache.match(`${MANIFEST_PREFIX}${spec.id}.json`).catch(() => undefined);
+      if (!manResp) {
+        return { ok: false, status: 'not_downloaded', message: `「${spec.name}」尚未下载完成，请先点击下载` };
+      }
+
+      const manifest = (await manResp.json().catch(() => null)) as StoredManifest | null;
+      if (!manifest || manifest.version !== 2 || !manifest.cssText) {
+        return { ok: false, status: 'not_downloaded', message: `「${spec.name}」本地缓存无效，请重新下载` };
+      }
+
+      // Materialize EVERY cached slice to local RAM blob: URL (fail cleanly if any slice evicted)
+      let nextCss = manifest.cssText;
+      const blobUrls: string[] = [];
+      const entries = Object.entries(manifest.sliceKeys || {});
+
+      await Promise.all(
+        entries.map(async ([origUrl, cacheKey]) => {
+          const hit = await cache.match(cacheKey).catch(() => undefined);
+          if (!hit) return;
+          const blob = await hit.blob();
+          const objUrl = URL.createObjectURL(blob);
+          blobUrls.push(objUrl);
+          nextCss = nextCss.split(`url('${origUrl}')`).join(`url('${objUrl}')`);
+        })
+      );
+
+      if (!entries.length || blobUrls.length < entries.length) {
+        blobUrls.forEach((u) => { try { URL.revokeObjectURL(u); } catch {} });
+        return { ok: false, status: 'not_downloaded', message: `「${spec.name}」缓存分片不完整，请重新下载` };
+      }
+
+      const old = injectedBlobUrls.get(spec.id) || [];
+      old.forEach((u) => { try { URL.revokeObjectURL(u); } catch {} });
+      injectedBlobUrls.set(spec.id, blobUrls);
+      materializedCss.set(spec.id, nextCss);
+      finalCss = nextCss;
     }
-    const manResp = await cache.match(`${MANIFEST_PREFIX}${spec.id}.json`).catch(() => undefined);
-    if (!manResp) {
-      return { ok: false, status: 'not_downloaded', message: `「${spec.name}」尚未下载完成，请先点击下载` };
+
+    injectFontStyle(spec.id, finalCss);
+
+    // Pre-warm glyph faces from local RAM blobs BEFORE switching CSS variable
+    if (typeof document !== 'undefined' && document.fonts && spec.checkFamily) {
+      try {
+        await Promise.race([
+          Promise.all([
+            document.fonts.load(`400 18px "${spec.checkFamily}"`, '纸条阅览器落霞与孤鹜齐飞秋水共长天一色'),
+            document.fonts.load(`700 18px "${spec.checkFamily}"`, '纸条阅览器作文范文精选'),
+          ]),
+          sleep(2500),
+        ]);
+      } catch {}
     }
 
-    const manifest = (await manResp.json().catch(() => null)) as StoredManifest | null;
-    if (!manifest || manifest.version !== 2 || !manifest.cssText) {
-      return { ok: false, status: 'not_downloaded', message: `「${spec.name}」本地缓存无效，请重新下载` };
+    if (typeof document !== 'undefined') {
+      document.documentElement.style.setProperty('--zt-reader-font', spec.stack);
+      document.documentElement.dataset.ztFont = spec.id;
     }
 
-    // Materialize every cached slice to local RAM blob: URL (0ms lookup when browsing!)
-    let nextCss = manifest.cssText;
-    const blobUrls: string[] = [];
-    const entries = Object.entries(manifest.sliceKeys || {});
-
-    await Promise.all(
-      entries.map(async ([origUrl, cacheKey]) => {
-        const hit = await cache.match(cacheKey).catch(() => undefined);
-        if (!hit) return;
-        const blob = await hit.blob();
-        const objUrl = URL.createObjectURL(blob);
-        blobUrls.push(objUrl);
-        nextCss = nextCss.split(`url('${origUrl}')`).join(`url('${objUrl}')`);
-      })
-    );
-
-    if (!blobUrls.length) {
-      return { ok: false, status: 'not_downloaded', message: `「${spec.name}」缓存分片丢失，请重新下载` };
+    return {
+      ok: true,
+      status: 'cached',
+      message: `已启用「${spec.name}」`,
+    };
+  })().finally(() => {
+    if (activeFontPromises.get(spec.id) === task) {
+      activeFontPromises.delete(spec.id);
     }
+  });
 
-    const old = injectedBlobUrls.get(spec.id) || [];
-    old.forEach((u) => { try { URL.revokeObjectURL(u); } catch {} });
-    injectedBlobUrls.set(spec.id, blobUrls);
-    materializedCss.set(spec.id, nextCss);
-    finalCss = nextCss;
-  }
+  activeFontPromises.set(spec.id, task);
+  return task;
+}
 
-  injectFontStyle(spec.id, finalCss);
-
-  // Pre-warm glyph faces from local RAM blobs BEFORE switching CSS variable
-  if (typeof document !== 'undefined' && document.fonts && spec.checkFamily) {
-    try {
-      await Promise.race([
-        Promise.all([
-          document.fonts.load(`400 18px "${spec.checkFamily}"`, '纸条阅览器落霞与孤鹜齐飞秋水共长天一色'),
-          document.fonts.load(`700 18px "${spec.checkFamily}"`, '纸条阅览器作文范文精选'),
-        ]),
-        sleep(2500),
-      ]);
-    } catch {}
-  }
-
-  if (typeof document !== 'undefined') {
-    document.documentElement.style.setProperty('--zt-reader-font', spec.stack);
-    document.documentElement.dataset.ztFont = spec.id;
-  }
-
-  return {
-    ok: true,
-    status: 'cached',
-    message: `已启用「${spec.name}」`,
-  };
+export async function ensureCloudFontGlyphs(fontId: CloudFontId, text: string): Promise<void> {
+  const spec = getCloudFontSpec(fontId);
+  if (spec.id === 'system' || !spec.checkFamily || typeof document === 'undefined' || !document.fonts) return;
+  const act = await activateCachedCloudFont(spec.id);
+  if (!act.ok) return;
+  const uniq = [...new Set(String(text || ''))].join('').slice(0, 4000);
+  if (!uniq) return;
+  try {
+    await Promise.race([
+      Promise.all([
+        document.fonts.load(`400 18px "${spec.checkFamily}"`, uniq),
+        document.fonts.load(`700 18px "${spec.checkFamily}"`, uniq),
+      ]),
+      sleep(3000),
+    ]);
+  } catch {}
 }
 
 /**

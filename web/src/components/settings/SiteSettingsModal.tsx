@@ -16,6 +16,7 @@ import {
   Info,
   ExternalLink,
   Download,
+  HelpCircle,
 } from 'lucide-react';
 import type { PaperTheme, ReaderPrefs } from '../../types';
 import { GRADE_META, type GradeCode } from '../../lib/gradeFilter';
@@ -36,6 +37,8 @@ interface Props {
   open: boolean;
   prefs: ReaderPrefs;
   defaultMediaProxy?: boolean;
+  basketCount?: number;
+  onOpenBasket?: () => void;
   cachedFonts: Record<string, CachedFontMeta>;
   fontProgress: FontDownloadProgress | null;
   fontNotice?: FontNotice | null;
@@ -43,6 +46,7 @@ interface Props {
   onDeleteCachedFont: (id: CloudFontId) => void;
   onClearAllFonts: () => void;
   onUpdatePrefs: (next: ReaderPrefs) => void;
+  onRestartOnboarding?: () => void;
   onClose: () => void;
 }
 
@@ -58,6 +62,8 @@ export const SiteSettingsModal: React.FC<Props> = ({
   open,
   prefs,
   defaultMediaProxy = false,
+  basketCount = 0,
+  onOpenBasket,
   cachedFonts,
   fontProgress,
   fontNotice,
@@ -65,6 +71,7 @@ export const SiteSettingsModal: React.FC<Props> = ({
   onDeleteCachedFont,
   onClearAllFonts,
   onUpdatePrefs,
+  onRestartOnboarding,
   onClose,
 }) => {
   const effectiveMediaProxy = prefs.mediaProxy !== undefined ? prefs.mediaProxy : defaultMediaProxy;
@@ -101,6 +108,7 @@ export const SiteSettingsModal: React.FC<Props> = ({
       className="fixed inset-0 z-[65] bg-black/45 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
     >
       <div
+        data-tour="settings-modal-card"
         onClick={(e) => e.stopPropagation()}
         className="w-full sm:max-w-lg bg-[#FAF9F6] text-[#1F1E1B] rounded-t-3xl sm:rounded-3xl shadow-2xl border border-[#EBE8E0] overflow-hidden max-h-[88dvh] flex flex-col"
       >
@@ -432,11 +440,113 @@ export const SiteSettingsModal: React.FC<Props> = ({
             </div>
           </section>
 
-          {/* Section 4: 横屏分栏布局 */}
+          {/* Section 3.5: 下载篮悬浮球（全端可用） */}
+          <section className="bg-white rounded-2xl p-4 border border-[#EBE8E0] space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-[#4A4842]">
+                <Download className="w-4 h-4 text-[#C3241E]" />
+                <span>下载篮悬浮球</span>
+              </div>
+              {!prefs.basketBallHidden && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdatePrefs({
+                      ...prefs,
+                      basketPeekSec: 1.5,
+                      basketBallSide: 'right',
+                      basketBallYRatio: 0.76,
+                    })
+                  }
+                  className="px-2.5 py-1 rounded-lg bg-[#F2F0EA] hover:bg-[#E7E3D9] text-[11px] text-[#4A4842] flex items-center gap-1 cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" /> 重置位置
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between gap-3 text-xs">
+              <div className="min-w-0">
+                <p className="font-medium text-[#1F1E1B]">显示下载篮悬浮球</p>
+                <p className="text-[11px] text-[#8C887E] leading-snug mt-0.5">
+                  {prefs.basketBallHidden
+                    ? '已关闭页面悬浮球；需要批量打包时可从此处或左边栏打开下载篮。'
+                    : '开启后可自由拖动并吸边半隐；鼠标移过或手机轻触弹出停留设定时长。'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onUpdatePrefs({ ...prefs, basketBallHidden: !prefs.basketBallHidden })}
+                className={`shrink-0 whitespace-nowrap px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer transition ${
+                  !prefs.basketBallHidden ? 'bg-[#C3241E] text-white' : 'bg-[#F2F0EA] text-[#5E5B54]'
+                }`}
+              >
+                {!prefs.basketBallHidden ? '已开启' : '已关闭'}
+              </button>
+            </div>
+
+            {prefs.basketBallHidden ? (
+              basketCount > 0 && onOpenBasket ? (
+                <button
+                  type="button"
+                  onClick={onOpenBasket}
+                  className="w-full py-2 px-3 rounded-xl bg-[#FCEAEA] hover:bg-[#F7D4D3] text-[#C3241E] text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer transition"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>打开下载篮（已选 {basketCount} 篇）</span>
+                </button>
+              ) : null
+            ) : (
+              <div className="rounded-xl bg-[#FAF9F6] border border-[#EBE8E0] px-3 py-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <label className="text-[11px] font-medium text-[#5E5B54]">吸边弹出停留时长（秒）</label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="number"
+                      min={0.3}
+                      max={15}
+                      step={0.1}
+                      value={Number(prefs.basketPeekSec) > 0 ? prefs.basketPeekSec : 1.5}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val) && val >= 0.3 && val <= 15) {
+                          onUpdatePrefs({ ...prefs, basketPeekSec: Math.round(val * 10) / 10 });
+                        }
+                      }}
+                      className="w-20 px-2.5 py-1 rounded-lg bg-white border border-[#E5E1D6] font-mono text-xs text-right focus:outline-none focus:border-[#C3241E]"
+                    />
+                    <span className="text-[11px] text-[#8C887E]">秒</span>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {[0.8, 1.5, 2.5, 5.0].map((sec) => {
+                    const cur = Number(prefs.basketPeekSec) > 0 ? Number(prefs.basketPeekSec) : 1.5;
+                    const active = Math.abs(cur - sec) < 0.05;
+                    return (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() => onUpdatePrefs({ ...prefs, basketPeekSec: sec })}
+                        className={`px-2 py-0.5 rounded-md border text-[11px] cursor-pointer transition ${
+                          active
+                            ? 'bg-[#FCEAEA] border-[#C3241E]/40 text-[#C3241E] font-medium'
+                            : 'bg-white border-[#E5E1D6] text-[#6E6B64] hover:border-[#C3241E]/40'
+                        }`}
+                      >
+                        {sec}s{sec === 1.5 ? ' 默认' : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* Section 4: 横屏分栏与边栏布局 */}
           <section className="hidden md:block bg-white rounded-2xl p-4 border border-[#EBE8E0] space-y-3">
             <div className="flex items-center gap-1.5 text-xs font-bold text-[#4A4842]">
               <Columns2 className="w-4 h-4 text-[#C3241E]" />
-              <span>横屏分栏布局</span>
+              <span>横屏分栏与边栏布局</span>
             </div>
 
             <div className="flex items-center justify-between text-xs">
@@ -454,10 +564,78 @@ export const SiteSettingsModal: React.FC<Props> = ({
               </button>
             </div>
 
+            <div className="pt-2.5 border-t border-[#F2F0EA] space-y-2.5 text-xs">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="font-medium text-[#1F1E1B]">左边栏自动隐藏</p>
+                  <p className="text-[11px] text-[#8C887E] leading-snug mt-0.5">
+                    开启后不用时自动收起，鼠标移至屏幕最左边缘自动展开，离开边栏后自动重新收起。
+                  </p>
+                </div>
+                <button
+                  onClick={() =>
+                    onUpdatePrefs({
+                      ...prefs,
+                      navAutoHide: !prefs.navAutoHide,
+                      navCollapsed: false,
+                    })
+                  }
+                  className={`shrink-0 whitespace-nowrap px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer transition ${
+                    prefs.navAutoHide ? 'bg-[#C3241E] text-white' : 'bg-[#F2F0EA] text-[#5E5B54]'
+                  }`}
+                >
+                  {prefs.navAutoHide ? '已开启' : '已关闭'}
+                </button>
+              </div>
+
+              <div className="rounded-xl bg-[#FAF9F6] border border-[#EBE8E0] px-3 py-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <label className="text-[11px] font-medium text-[#5E5B54]">鼠标离开后自动收起延时（秒）</label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="number"
+                      min={0.2}
+                      max={15}
+                      step={0.1}
+                      value={Number(prefs.navAutoHideSec) > 0 ? prefs.navAutoHideSec : 1.5}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val) && val >= 0.2 && val <= 15) {
+                          onUpdatePrefs({ ...prefs, navAutoHideSec: Math.round(val * 10) / 10 });
+                        }
+                      }}
+                      className="w-20 px-2.5 py-1 rounded-lg bg-white border border-[#E5E1D6] font-mono text-xs text-right focus:outline-none focus:border-[#C3241E]"
+                    />
+                    <span className="text-[11px] text-[#8C887E]">秒</span>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {[0.5, 1.0, 1.5, 2.5, 5.0].map((sec) => {
+                    const cur = Number(prefs.navAutoHideSec) > 0 ? Number(prefs.navAutoHideSec) : 1.5;
+                    const active = Math.abs(cur - sec) < 0.05;
+                    return (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() => onUpdatePrefs({ ...prefs, navAutoHideSec: sec })}
+                        className={`px-2 py-0.5 rounded-md border text-[11px] cursor-pointer transition ${
+                          active
+                            ? 'bg-[#FCEAEA] border-[#C3241E]/40 text-[#C3241E] font-medium'
+                            : 'bg-white border-[#E5E1D6] text-[#6E6B64] hover:border-[#C3241E]/40'
+                        }`}
+                      >
+                        {sec}s{sec === 1.5 ? ' 默认' : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
             <div className="flex items-center justify-between text-xs pt-2 border-t border-[#F2F0EA]">
               <span className="text-[#6E6B64]">当前左侧列表宽度：{prefs.feedWidth || 440}px</span>
               <button
-                onClick={() => onUpdatePrefs({ ...prefs, feedWidth: 440, navCollapsed: false })}
+                onClick={() => onUpdatePrefs({ ...prefs, feedWidth: 440, navCollapsed: false, navAutoHide: false, navAutoHideSec: 1.5 })}
                 className="px-2.5 py-1 rounded-lg bg-[#F2F0EA] hover:bg-[#E7E3D9] text-[#4A4842] flex items-center gap-1 cursor-pointer"
               >
                 <RotateCcw className="w-3 h-3" /> 恢复默认
@@ -465,8 +643,32 @@ export const SiteSettingsModal: React.FC<Props> = ({
             </div>
           </section>
 
-          {/* Section 5: 关于 */}
+          {/* Section 5: 新手引导与关于 */}
           <section className="bg-white rounded-2xl p-4 border border-[#EBE8E0] space-y-3">
+            {onRestartOnboarding && (
+              <div className="p-3.5 rounded-2xl bg-gradient-to-r from-[#FCEAEA]/80 via-[#FAF5E8]/80 to-[#FAF9F6] border border-[#F2D2D0] flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-[#8D1B17]">
+                    <HelpCircle className="w-4 h-4 text-[#C3241E] shrink-0" />
+                    <span>新手功能引导教程</span>
+                  </div>
+                  <p className="text-[11px] text-[#6E6B64] mt-0.5 leading-snug">
+                    重新浏览当前设备专属交互教程，快速掌握高级搜索、PDF/听书下载与悬浮球用法
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onRestartOnboarding();
+                  }}
+                  className="shrink-0 px-3.5 py-2 rounded-full bg-[#C3241E] hover:bg-[#A81D18] text-white text-xs font-semibold cursor-pointer shadow-xs transition whitespace-nowrap"
+                >
+                  重新打开
+                </button>
+              </div>
+            )}
+
             <div className="flex items-center gap-1.5 text-xs font-bold text-[#4A4842]">
               <Info className="w-4 h-4 text-[#C3241E]" />
               <span>关于</span>
@@ -480,11 +682,11 @@ export const SiteSettingsModal: React.FC<Props> = ({
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="font-serif-zt font-bold text-sm text-[#1F1E1B]">纸条阅览器</span>
                   <span className="px-2 py-0.5 rounded-full bg-[#FCEAEA] text-[#C3241E] text-[10px] font-semibold whitespace-nowrap">
-                    版本 1.0
+                    版本 1.0.1
                   </span>
                 </div>
                 <p className="text-[11px] text-[#76736B] mt-0.5 leading-snug">
-                  登录自有纸条付费会员账号，提供多端沉浸阅览、长图生成与离线导出服务。
+                  登录自有「作文纸条」付费会员账号，提供多端沉浸阅览、客户端长图生成与全格式下载导出服务。
                 </p>
               </div>
             </div>
@@ -508,7 +710,7 @@ export const SiteSettingsModal: React.FC<Props> = ({
 
         {/* Footer */}
         <div className="px-5 py-3 bg-white border-t border-[#EBE8E0] flex items-center justify-between shrink-0">
-          <span className="text-[11px] text-[#9A968C]">纸条阅览器 · 版本 1.0</span>
+          <span className="text-[11px] text-[#9A968C]">纸条阅览器 · 版本 1.0.1</span>
           <button
             onClick={onClose}
             className="px-5 py-1.5 rounded-full bg-[#1F1E1B] text-white text-xs font-medium cursor-pointer hover:bg-black transition"

@@ -137,8 +137,18 @@ export const ArticleImageModal: React.FC<Props> = ({
     pagesRef.current = generatedPages;
   }, [generatedPages]);
 
+  const dlTimersRef = useRef<number[]>([]);
+
+  const clearDownloadTimers = () => {
+    for (const id of dlTimersRef.current) window.clearTimeout(id);
+    dlTimersRef.current = [];
+  };
+
   useEffect(() => {
-    return () => revokePages(pagesRef.current);
+    return () => {
+      clearDownloadTimers();
+      revokePages(pagesRef.current);
+    };
   }, []);
 
   useEffect(() => {
@@ -155,7 +165,10 @@ export const ArticleImageModal: React.FC<Props> = ({
 
   // Reset modal state whenever opened with a new entry
   useEffect(() => {
-    if (!open || !entry) return;
+    if (!open || !entry) {
+      clearDownloadTimers();
+      return;
+    }
     setMode('preview');
     setGeneratedPages((prev) => {
       revokePages(prev);
@@ -163,6 +176,8 @@ export const ArticleImageModal: React.FC<Props> = ({
     });
     setErrMsg('');
     setZoomFull(false);
+    setLoadingImgs(false);
+    setLoadedMap(new Map());
     setOpts((prev) => ({
       ...prev,
       theme: mapPaperTheme(initialTheme),
@@ -183,7 +198,11 @@ export const ArticleImageModal: React.FC<Props> = ({
 
   // Preload safe CORS-clean images for canvas whenever entry or imageMode changes
   useEffect(() => {
-    if (!open || !parsedDoc || opts.imageMode === 'none' || !parsedDoc.imageUrls.length) return;
+    if (!open || !parsedDoc || opts.imageMode === 'none' || !parsedDoc.imageUrls.length) {
+      setLoadingImgs(false);
+      setLoadedMap(new Map());
+      return;
+    }
     let alive = true;
     setLoadingImgs(true);
     preloadDocImages(parsedDoc.imageUrls)
@@ -319,8 +338,13 @@ export const ArticleImageModal: React.FC<Props> = ({
   };
 
   const handleDownloadAll = () => {
+    clearDownloadTimers();
+    const total = generatedPages.length;
     generatedPages.forEach((pg, idx) => {
-      setTimeout(() => downloadPage(pg, generatedPages.length), idx * 220);
+      const tid = window.setTimeout(() => {
+        downloadPage(pg, total);
+      }, idx * 220);
+      dlTimersRef.current.push(tid);
     });
   };
 

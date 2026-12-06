@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
   ChevronLeft,
@@ -10,8 +11,8 @@ import {
   Star,
   Plus,
   Check,
-  Maximize2,
-  Minimize2,
+  PanelRightClose,
+  PanelRightOpen,
   Type,
   MessageSquare,
   Sparkles,
@@ -42,10 +43,12 @@ import {
   buildClientStandaloneHtml,
   buildClientTxt,
   exportPrintPdf,
+  fetchClientAudioBytes,
   saveFilename,
   triggerDownload,
   type ExportEntry,
 } from '../../lib/clientExport';
+import { renderEntriesToClientPdfBlob } from '../../lib/clientPdf';
 import {
   handleImgError,
   isZhitiaoMediaUrl,
@@ -59,6 +62,11 @@ import {
   type CloudFontId,
   type FontDownloadProgress,
 } from '../../lib/cloudFonts';
+import {
+  ensureStructuredArticleHtml,
+  formatQuoteMultiline,
+  parseZhitiaoTitle,
+} from '../../lib/quoteFormat';
 
 interface Props {
   target: ReaderTarget;
@@ -83,8 +91,9 @@ interface Props {
   onJumpCollection?: (id: string) => void;
   onJumpMonthly?: (id: string) => void;
   onClose?: () => void;
-  expanded?: boolean;
-  onToggleExpand?: () => void;
+  onCloseRightPane?: () => void;
+  onCollapseSplit?: () => void;
+  onOpenSplit?: () => void;
   isMobileModal?: boolean;
 }
 
@@ -170,6 +179,50 @@ function parseInternalHref(href: string): { attr: string; id: string } | null {
   return null;
 }
 
+const SAFE_STYLE_PROPS = new Set([
+  'color',
+  'background-color',
+  'text-align',
+  'font-weight',
+  'font-style',
+  'text-decoration',
+  'text-indent',
+  'line-height',
+]);
+
+function sanitizeInlineStyle(raw: string): string {
+  if (!raw) return '';
+  const kept: string[] = [];
+  for (const decl of String(raw).split(';')) {
+    const colonIdx = decl.indexOf(':');
+    if (colonIdx <= 0) continue;
+    const prop = decl.slice(0, colonIdx).trim().toLowerCase();
+    const val = decl.slice(colonIdx + 1).trim();
+    if (!SAFE_STYLE_PROPS.has(prop) || !val) continue;
+    if (/url\s*\(|expression\s*\(|@import|javascript:|vbscript:|behavior\s*:|-moz-binding/i.test(val)) continue;
+    if (!/^[#a-zA-Z0-9(),.\s%+-]{1,80}$/.test(val)) continue;
+    kept.push(`${prop}: ${val}`);
+  }
+  return kept.join('; ');
+}
+
+function sanitizeSrcset(raw: string): string {
+  if (!raw) return '';
+  const parts: string[] = [];
+  for (const item of String(raw).split(',')) {
+    const seg = item.trim();
+    if (!seg) continue;
+    const tokens = seg.split(/\s+/);
+    const urlPart = tokens[0].replace(/[\u0000-\u0020\u007f]/g, '');
+    const desc = tokens.slice(1).join(' ');
+    if (/^https?:\/\//i.test(urlPart) || urlPart.startsWith('/')) {
+      const proxied = mediaSrc(upgradeZhitiaoHttps(urlPart));
+      parts.push(desc ? `${proxied} ${desc}` : proxied);
+    }
+  }
+  return parts.join(', ');
+}
+
 function sanitizeHtmlForRender(rawHtml: string): {
   html: string;
   toc: TocItem[];
@@ -185,7 +238,25 @@ function sanitizeHtmlForRender(rawHtml: string): {
 
   const parser = new DOMParser();
   const doc = parser.parseFromString(rawHtml, 'text/html');
-  doc.querySelectorAll('script, iframe, object, embed').forEach((n) => n.remove());
+  doc
+    .querySelectorAll('script, iframe, object, embed, svg, math, style, link, meta, base, form, frame, frameset, template')
+    .forEach((n) => n.remove());
+  doc.body.querySelectorAll('*').forEach((el) => {
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith('on') || name === 'srcdoc' || name === 'formaction') {
+        el.removeAttribute(attr.name);
+      } else if (name === 'style') {
+        const cleanStyle = sanitizeInlineStyle(attr.value);
+        if (cleanStyle) el.setAttribute('style', cleanStyle);
+        else el.removeAttribute('style');
+      } else if (name === 'srcset') {
+        const cleanSrcset = sanitizeSrcset(attr.value);
+        if (cleanSrcset) el.setAttribute('srcset', cleanSrcset);
+        else el.removeAttribute('srcset');
+      }
+    }
+  });
 
   // 1. Handle App router banners: remove VIP/WeChat/Course promos, wire content banners to native Reader/Library
   doc.querySelectorAll('img.wxJump-by_img, img.coureJump-by_img').forEach((el) => {
@@ -385,22 +456,49 @@ function sanitizeHtmlForRender(rawHtml: string): {
     } else if (/^https?:\/\//i.test(href)) {
       a.setAttribute('target', '_blank');
       a.setAttribute('rel', 'noopener noreferrer');
-    } else if (/^javascript:/i.test(href) || href === '#') {
+    } else {
       a.removeAttribute('href');
     }
   });
 
   // 4. Upgrade http:// Zhitiao images to https:// and honor Tunnel media proxy / lazy loading
   doc.querySelectorAll('img').forEach((img) => {
-    const rawSrc = img.getAttribute('src') || img.getAttribute('data-src') || '';
-    if (rawSrc) {
+    const rawSrc = (img.getAttribute('src') || img.getAttribute('data-src') || '').replace(/[\u0000-\u0020\u007f]/g, '').trim();
+    const isSafeImg =
+      /^https?:\/\//i.test(rawSrc) ||
+      rawSrc.startsWith('/') ||
+      /^data:image\/(?:png|jpe?g|webp|gif);base64,/i.test(rawSrc);
+    if (rawSrc && isSafeImg) {
       const upgraded = upgradeZhitiaoHttps(rawSrc);
       img.setAttribute('data-raw-src', upgraded);
       img.setAttribute('src', mediaSrc(upgraded));
+    } else if (rawSrc) {
+      img.removeAttribute('src');
+      img.removeAttribute('data-src');
     }
     img.setAttribute('referrerpolicy', 'no-referrer');
     img.setAttribute('loading', 'lazy');
     img.setAttribute('decoding', 'async');
+  });
+
+  // 4b. Validate video/audio/source media attributes (src & poster) against safe protocols/proxy
+  doc.querySelectorAll('video, audio, source').forEach((mediaEl) => {
+    const rawMediaSrc = (mediaEl.getAttribute('src') || '').replace(/[\u0000-\u0020\u007f]/g, '').trim();
+    if (rawMediaSrc) {
+      if (/^https?:\/\//i.test(rawMediaSrc) || rawMediaSrc.startsWith('/')) {
+        mediaEl.setAttribute('src', upgradeZhitiaoHttps(rawMediaSrc));
+      } else {
+        mediaEl.removeAttribute('src');
+      }
+    }
+    const rawPoster = (mediaEl.getAttribute('poster') || '').replace(/[\u0000-\u0020\u007f]/g, '').trim();
+    if (rawPoster) {
+      if (/^https?:\/\//i.test(rawPoster) || rawPoster.startsWith('/')) {
+        mediaEl.setAttribute('poster', mediaSrc(upgradeZhitiaoHttps(rawPoster)));
+      } else {
+        mediaEl.removeAttribute('poster');
+      }
+    }
   });
 
   let paraIdx = 0;
@@ -456,8 +554,9 @@ export const ReaderPane: React.FC<Props> = ({
   onJumpCollection,
   onJumpMonthly,
   onClose,
-  expanded,
-  onToggleExpand,
+  onCloseRightPane,
+  onCollapseSplit,
+  onOpenSplit,
   isMobileModal,
 }) => {
   const [loading, setLoading] = useState(true);
@@ -492,11 +591,22 @@ export const ReaderPane: React.FC<Props> = ({
   const [selPopup, setSelPopup] = useState<{ text: string; x: number; y: number } | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   const flashToast = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(''), 2200);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast('');
+    }, 2400);
   };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -511,6 +621,7 @@ export const ReaderPane: React.FC<Props> = ({
     setActiveNote(null);
     setInlineNotesOpen(false);
     setLastNoteIdx(-1);
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) setShowToc(false);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
 
     (async () => {
@@ -536,8 +647,27 @@ export const ReaderPane: React.FC<Props> = ({
 
   const parsedArticle = useMemo(() => {
     if (!article) return { html: '', toc: [], paragraphs: [], notes: {} as Record<string, EssayNote>, noteList: [] as EssayNote[] };
-    return sanitizeHtmlForRender(article.contentHtml || `<p>${article.text.replace(/\n/g, '</p><p>')}</p>`);
+    const structured = ensureStructuredArticleHtml(article.contentHtml || article.text || '');
+    return sanitizeHtmlForRender(structured);
   }, [article, prefs.mediaProxy]);
+
+  const parsedArticleTitle = useMemo(
+    () =>
+      article
+        ? parseZhitiaoTitle(article.title, { coverPic: article.coverPic, wordCount: article.wordCount })
+        : null,
+    [article]
+  );
+
+  const parsedPost = useMemo(() => {
+    if (!post) return { html: '', toc: [], paragraphs: [], notes: {} as Record<string, EssayNote>, noteList: [] as EssayNote[] };
+    if (post.html && post.html.trim()) {
+      const parsed = sanitizeHtmlForRender(ensureStructuredArticleHtml(post.html));
+      if (parsed.html.trim()) return parsed;
+    }
+    const fallbackParas = (post.text || '').split(/\n+/).map((s) => s.trim()).filter(Boolean);
+    return { html: '', toc: [], paragraphs: fallbackParas, notes: {} as Record<string, EssayNote>, noteList: [] as EssayNote[] };
+  }, [post, prefs.mediaProxy]);
 
   const parsedTopicAnalysis = useMemo(() => {
     if (!topic?.aiAnalysis) return { html: '', toc: [], paragraphs: [], notes: {} as Record<string, EssayNote>, noteList: [] as EssayNote[] };
@@ -730,7 +860,10 @@ export const ReaderPane: React.FC<Props> = ({
     });
   };
 
-  const displayTitle = article?.title || post?.conception || (post ? `${post.author} · 练笔` : topic ? `作文题 · ${topic.tags || topic.id}` : target.title || '加载中...');
+  const displayTitle =
+    (parsedArticleTitle ? parsedArticleTitle.inlineText : '') ||
+    post?.conception ||
+    (post ? `${post.author} · 练笔` : topic ? `作文题 · ${topic.tags || topic.id}` : parseZhitiaoTitle(target.title).inlineText || '加载中...');
   const displaySubtitle = article?.subtitle || post?.circle?.name || (topic ? topic.grades : target.subtitle);
   const displayAuthor = article?.author || post?.author || '纸条君';
   const displayCover = article?.coverPic || post?.images?.[0]?.picPath || target.coverPic || '';
@@ -742,7 +875,7 @@ export const ReaderPane: React.FC<Props> = ({
     return null;
   };
 
-  const handleDownload = async (mode: 'md' | 'txt' | 'html' | 'html_embed' | 'pdf') => {
+  const handleDownload = async (mode: 'md' | 'txt' | 'html' | 'html_embed' | 'pdf' | 'pdf_file' | 'mp3') => {
     const entry = currentExportEntry();
     if (!entry) return;
     setShowDownloadMenu(false);
@@ -759,9 +892,46 @@ export const ReaderPane: React.FC<Props> = ({
         const html = await buildClientStandaloneHtml([entry], { title: displayTitle, embedImages: mode === 'html_embed' });
         triggerDownload(html, saveFilename(displayTitle, 'html'), 'text/html;charset=utf-8');
         flashToast('已导出 1:1 离线 HTML');
+      } else if (mode === 'pdf_file') {
+        flashToast('正在本地极速生成真实排版 PDF...');
+        const t0 = performance.now();
+        const blob = await renderEntriesToClientPdfBlob([entry], {
+          title: displayTitle,
+          includeImages: true,
+          fontId: prefs.fontFamily,
+        });
+        triggerDownload(blob, saveFilename(displayTitle, 'pdf'), 'application/pdf');
+        const sec = ((performance.now() - t0) / 1000).toFixed(2);
+        flashToast(`PDF 本地生成完成 (${sec}s)`);
+      } else if (mode === 'mp3') {
+        if (!article) {
+          flashToast('仅文章类内容支持下载官方听书原声 MP3');
+          return;
+        }
+        flashToast('正在检测官方听书原声...');
+        const info = await api.articleAudio(article.id);
+        if (!info?.available || !info.url) {
+          flashToast('本文暂无官方原声 MP3（仅真人精读文章附带独立音频）');
+          return;
+        }
+        let lastToastAt = 0;
+        const { blob } = await fetchClientAudioBytes(info.url, {
+          onProgress: (loaded, total) => {
+            const now = Date.now();
+            if (now - lastToastAt < 350) return;
+            lastToastAt = now;
+            const mb = (loaded / 1048576).toFixed(1);
+            const totStr = total > 0 ? ` / ${(total / 1048576).toFixed(1)} MB` : ' MB';
+            flashToast(`正在本地下载听书 MP3 (${mb}${totStr})...`);
+          },
+        });
+        triggerDownload(blob, saveFilename(displayTitle, 'mp3'), 'audio/mpeg');
+        flashToast(`听书 MP3 下载完成 (${(blob.size / 1048576).toFixed(1)} MB)`);
       } else if (mode === 'pdf') {
         await exportPrintPdf([entry], displayTitle);
       }
+    } catch {
+      flashToast(mode === 'mp3' ? '听书音频下载失败，请稍后重试' : '导出失败，请重试');
     } finally {
       setExportBusy(false);
     }
@@ -770,12 +940,18 @@ export const ReaderPane: React.FC<Props> = ({
   const handleListen = async () => {
     if (audioLoading) return;
     setAudioLoading(true);
+    const enrichedTarget: ReaderTarget = {
+      ...target,
+      title: displayTitle,
+      subtitle: displaySubtitle,
+      coverPic: displayCover,
+    };
     try {
       if (article) {
         const res = await api.articleAudio(article.id);
         if (res.available && res.url) {
           onPlayAudio({
-            target,
+            target: enrichedTarget,
             title: displayTitle,
             mode: 'mp3',
             mp3Url: res.url,
@@ -785,18 +961,18 @@ export const ReaderPane: React.FC<Props> = ({
           return;
         }
         const paras = parsedArticle.paragraphs.length ? parsedArticle.paragraphs : article.text.split(/\n+/).filter(Boolean);
-        onPlayAudio({ target, title: displayTitle, mode: 'tts', paragraphs: paras });
+        onPlayAudio({ target: enrichedTarget, title: displayTitle, mode: 'tts', paragraphs: paras });
         flashToast('已启动浏览器语音朗读');
       } else if (post) {
-        const paras = post.text.split(/\n+/).filter(Boolean);
-        onPlayAudio({ target, title: displayTitle, mode: 'tts', paragraphs: paras });
+        const paras = parsedPost.paragraphs.length ? parsedPost.paragraphs : (post.text || '').split(/\n+/).filter(Boolean);
+        onPlayAudio({ target: enrichedTarget, title: displayTitle, mode: 'tts', paragraphs: paras });
       } else if (topic) {
         const paras = [topic.topic, ...(parsedTopicAnalysis.paragraphs || [])].filter(Boolean);
-        onPlayAudio({ target, title: displayTitle, mode: 'tts', paragraphs: paras });
+        onPlayAudio({ target: enrichedTarget, title: displayTitle, mode: 'tts', paragraphs: paras });
       }
     } catch {
       const fallback = (article?.text || post?.text || topic?.topic || '').split(/\n+/).filter(Boolean);
-      if (fallback.length) onPlayAudio({ target, title: displayTitle, mode: 'tts', paragraphs: fallback });
+      if (fallback.length) onPlayAudio({ target: enrichedTarget, title: displayTitle, mode: 'tts', paragraphs: fallback });
     } finally {
       setAudioLoading(false);
     }
@@ -847,13 +1023,20 @@ export const ReaderPane: React.FC<Props> = ({
 
   const tocList = article ? parsedArticle.toc : topic ? parsedTopicAnalysis.toc : [];
 
+  const scrollToTocAnchor = (anchorId: string, closeSheet = false) => {
+    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(anchorId) : anchorId;
+    const el = scrollRef.current?.querySelector(`#${escaped}`) || document.getElementById(anchorId);
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (closeSheet) setShowToc(false);
+  };
+
   return (
     <div
       onClick={() => {
         if (showDownloadMenu) setShowDownloadMenu(false);
         if (showPrefs) setShowPrefs(false);
       }}
-      className={`flex flex-col ${isMobileModal ? 'fixed inset-0 z-50 h-[100dvh] w-full' : 'relative h-full'} ${themeClass}`}
+      className={`flex flex-col ${isMobileModal ? 'fixed inset-0 z-50 h-[100dvh] w-full zt-reader-modal-enter' : 'relative h-full'} ${themeClass}`}
     >
       {/* Top Reader Toolbar */}
       <div
@@ -898,9 +1081,20 @@ export const ReaderPane: React.FC<Props> = ({
 
           {tocList.length > 0 && (
             <button
-              onClick={() => setShowToc((v) => !v)}
-              className="p-2 rounded-xl hover:bg-black/5 text-xs flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+              type="button"
+              data-tour="reader-toc-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                setShowPrefs(false);
+                setShowDownloadMenu(false);
+                setShowToc((v) => !v);
+              }}
+              className={`p-2 rounded-xl text-xs flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition ${
+                showToc ? 'bg-[#FCEAEA] text-[#C3241E]' : 'hover:bg-black/5'
+              }`}
               title="文章大纲"
+              aria-label="文章大纲"
+              aria-expanded={showToc}
             >
               <List className="w-4 h-4 shrink-0" />
               <span className="hidden xl:inline">大纲</span>
@@ -911,6 +1105,7 @@ export const ReaderPane: React.FC<Props> = ({
             onClick={(e) => {
               e.stopPropagation();
               setShowDownloadMenu(false);
+              if (typeof window !== 'undefined' && window.innerWidth < 1024) setShowToc(false);
               setShowPrefs((v) => !v);
             }}
             className="p-2 rounded-xl hover:bg-black/5 cursor-pointer shrink-0"
@@ -922,8 +1117,10 @@ export const ReaderPane: React.FC<Props> = ({
           {exposure.single_download && (
             <div className="relative shrink-0" onClick={(e) => e.stopPropagation()}>
               <button
+                data-tour="reader-download-btn"
                 onClick={() => {
                   setShowPrefs(false);
+                  if (typeof window !== 'undefined' && window.innerWidth < 1024) setShowToc(false);
                   setShowDownloadMenu((v) => !v);
                 }}
                 disabled={exportBusy || loading}
@@ -933,7 +1130,7 @@ export const ReaderPane: React.FC<Props> = ({
                 <span>下载</span>
               </button>
               {showDownloadMenu && (
-                <div className="absolute right-0 mt-2 w-56 bg-white text-[#1F1E1B] rounded-2xl shadow-xl border border-[#EBE8E0] py-1.5 z-30">
+                <div data-tour="reader-download-menu" className="absolute right-0 mt-2 w-56 bg-white text-[#1F1E1B] rounded-2xl shadow-xl border border-[#EBE8E0] py-1.5 z-30">
                   {onOpenImageExport && (
                     <button
                       onClick={() => {
@@ -949,6 +1146,28 @@ export const ReaderPane: React.FC<Props> = ({
                       <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#FCEAEA] text-[#C3241E]">预览</span>
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => handleDownload('pdf_file')}
+                    className="w-full px-3.5 py-2 text-left text-xs hover:bg-[#FCEAEA]/50 flex items-center justify-between gap-2 cursor-pointer font-medium text-[#8D1B17]"
+                  >
+                    <span className="flex items-center gap-2">
+                      <FileText className="w-3.5 h-3.5 text-[#C3241E]" /> 仅下载 PDF (.pdf)
+                    </span>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#FCEAEA] text-[#C3241E]">本地秒出</span>
+                  </button>
+                  {target.kind === 'article' && exposure.audio_tts && (
+                    <button
+                      type="button"
+                      onClick={() => handleDownload('mp3')}
+                      className="w-full px-3.5 py-2 text-left text-xs hover:bg-[#FAF5E8] flex items-center justify-between gap-2 cursor-pointer font-medium text-[#8A6118]"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Headphones className="w-3.5 h-3.5 text-[#B87D14]" /> 下载听书音频 (.mp3)
+                      </span>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#FAF5E8] text-[#9A6E1C]">官方原声</span>
+                    </button>
+                  )}
                   <button onClick={() => handleDownload('md')} className="w-full px-3.5 py-2 text-left text-xs hover:bg-[#F7F6F2] flex items-center gap-2 cursor-pointer">
                     <FileText className="w-3.5 h-3.5 text-[#1D7FA8]" /> Markdown (.md)
                   </button>
@@ -962,16 +1181,43 @@ export const ReaderPane: React.FC<Props> = ({
                     <ImageIcon className="w-3.5 h-3.5 text-emerald-600" /> 离线内嵌配图 HTML
                   </button>
                   <button onClick={() => handleDownload('pdf')} className="w-full px-3.5 py-2 text-left text-xs hover:bg-[#F7F6F2] flex items-center gap-2 cursor-pointer">
-                    <Printer className="w-3.5 h-3.5 text-[#8A6118]" /> 打印 / 另存 PDF
+                    <Printer className="w-3.5 h-3.5 text-[#8A6118]" /> 打印排版视图
                   </button>
                 </div>
               )}
             </div>
           )}
 
-          {onToggleExpand && (
-            <button onClick={onToggleExpand} className="hidden md:flex p-2 rounded-xl hover:bg-black/5 cursor-pointer" title={expanded ? '恢复分屏' : '宽屏专注阅读'}>
-              {expanded ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+          {!isMobileModal && onCollapseSplit && (
+            <button
+              onClick={onCollapseSplit}
+              className="hidden md:flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-black/[0.04] hover:bg-[#FCEAEA] hover:text-[#C3241E] text-xs font-medium cursor-pointer transition whitespace-nowrap shrink-0"
+              title="收起横屏分栏"
+            >
+              <PanelRightClose className="w-4 h-4 shrink-0 text-[#C3241E]" />
+              <span className="hidden lg:inline">收起分栏</span>
+            </button>
+          )}
+
+          {!isMobileModal && onCloseRightPane && (
+            <button
+              onClick={onCloseRightPane}
+              className="hidden md:flex p-1.5 rounded-xl hover:bg-black/5 hover:text-[#C3241E] cursor-pointer transition shrink-0"
+              title="关闭右边栏（点击任意新帖自动重新展开）"
+              aria-label="关闭右边栏"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+
+          {!isMobileModal && !onCollapseSplit && onOpenSplit && (
+            <button
+              onClick={onOpenSplit}
+              className="hidden md:flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-black/[0.04] hover:bg-[#FCEAEA] hover:text-[#C3241E] text-xs font-medium cursor-pointer transition whitespace-nowrap shrink-0"
+              title="开启横屏分栏"
+            >
+              <PanelRightOpen className="w-4 h-4 shrink-0 text-[#C3241E]" />
+              <span className="hidden lg:inline">开启分栏</span>
             </button>
           )}
         </div>
@@ -1134,104 +1380,215 @@ export const ReaderPane: React.FC<Props> = ({
           className="flex-1 overflow-y-auto px-5 sm:px-8 py-6 pb-36"
         >
           {loading ? (
-            <div className="max-w-2xl mx-auto py-20 flex flex-col items-center gap-3 text-sm opacity-60">
-              <Loader2 className="w-6 h-6 animate-spin text-[#C3241E]" />
-              <span>正在加载正文...</span>
+            <div key={`skel-${target.kind}-${target.id}`} className="max-w-[740px] mx-auto py-8 space-y-6 zt-post-header-enter">
+              <div className="space-y-3 flex flex-col items-center">
+                <div className="h-5 w-24 rounded-full zt-post-skeleton-bar" />
+                <div className="h-7 w-4/5 rounded-xl zt-post-skeleton-bar" />
+                <div className="h-4 w-44 rounded-lg zt-post-skeleton-bar" />
+              </div>
+              <div className="h-px bg-current/10" />
+              <div className="space-y-3.5 pt-2">
+                <div className="h-4 w-full rounded-lg zt-post-skeleton-bar" />
+                <div className="h-4 w-11/12 rounded-lg zt-post-skeleton-bar" />
+                <div className="h-4 w-4/5 rounded-lg zt-post-skeleton-bar" />
+                <div className="h-4 w-full rounded-lg zt-post-skeleton-bar mt-5" />
+                <div className="h-4 w-10/12 rounded-lg zt-post-skeleton-bar" />
+                <div className="h-4 w-3/4 rounded-lg zt-post-skeleton-bar" />
+              </div>
+              <div className="pt-2 flex items-center justify-center gap-2 text-xs opacity-55">
+                <Loader2 className="w-4 h-4 animate-spin text-[#C3241E]" />
+                <span>正在展卷加载正文...</span>
+              </div>
             </div>
           ) : err ? (
-            <div className="max-w-md mx-auto py-20 text-center space-y-2">
+            <div className="max-w-md mx-auto py-20 text-center space-y-2 zt-post-header-enter">
               <p className="text-sm text-[#C3241E] font-medium">{err}</p>
               <p className="text-xs opacity-60">若后台开启了「纯离线归档模式」，仅可阅读已归档到本地 SQLite 的内容。</p>
             </div>
           ) : (
-            <div className="max-w-[740px] mx-auto" ref={bodyRef} onClick={handleBodyClick}>
+            <div key={`${target.kind}:${target.id}`} className="max-w-[740px] mx-auto" ref={bodyRef} onClick={handleBodyClick}>
               {/* ARTICLE VIEW */}
               {article && (
                 <>
-                  <header className="text-center pb-5 mb-6 border-b border-current/10">
-                    <div className="flex items-center justify-center gap-2 flex-wrap mb-3">
-                      {article.categories?.primary?.map((c) => (
-                        <span key={c} className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-[#FCEAEA] text-[#C3241E] whitespace-nowrap">
-                          {c}
-                        </span>
-                      ))}
-                      {article.categories?.secondary?.slice(0, 3).map((c) => (
-                        <span key={c} className="px-2 py-0.5 rounded-full text-[11px] bg-black/5 opacity-75 whitespace-nowrap">
-                          {c}
-                        </span>
-                      ))}
-                    </div>
-                    <h1 className="font-serif-zt text-xl sm:text-2xl font-bold leading-snug">{article.title}</h1>
-                    {article.subtitle && <p className="mt-2.5 text-sm opacity-65 leading-relaxed">{article.subtitle}</p>}
-                    <div className="mt-3 flex items-center justify-center flex-wrap gap-x-3 gap-y-1 text-xs opacity-60">
-                      <span className="whitespace-nowrap shrink-0">{article.author || '纸条君'}</span>
-                      {article.wordCount ? <span className="whitespace-nowrap shrink-0">约 {article.wordCount} 字</span> : null}
-                      {article.archivedAt ? (
-                        <span className="text-emerald-600 opacity-100 font-medium whitespace-nowrap shrink-0">● 已本地归档</span>
-                      ) : null}
-                    </div>
-                    {parsedArticle.noteList.length > 0 && (
-                      <div className="no-print zt-note-controls mt-4 p-2.5 rounded-2xl bg-[#FAF6F0] text-[#3A352E] border border-[#EFE3D2] flex flex-wrap items-center justify-between gap-2 text-left">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="inline-flex items-center justify-center w-5 h-5 rounded-md bg-[#C3241E] text-white text-[11px] font-bold shrink-0">
-                            注
-                          </span>
-                          <div className="min-w-0">
-                            <p className="text-xs font-semibold text-[#9C1E19] truncate">
-                              名师旁批 · 共 {parsedArticle.noteList.length} 处
-                            </p>
-                            <p className="text-[10px] text-[#7A7165]">网页端可交互浏览，下载导出与打印自动过滤</p>
+                  {parsedArticleTitle?.isQuote ? (
+                    <header
+                      className={`zt-post-header-enter relative rounded-3xl p-6 sm:p-8 mb-7 border overflow-hidden ${
+                        prefs.theme === 'dark'
+                          ? 'bg-white/[0.04] border-white/10'
+                          : prefs.theme === 'parchment'
+                          ? 'bg-[#EFE4CA]/75 border-[#DFCFAF]'
+                          : 'bg-gradient-to-br from-[#FAF7F0] via-[#FCFBF7] to-[#F4EDE0] border-[#EAE0CE]'
+                      }`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="pointer-events-none select-none font-serif-zt text-7xl leading-none text-[#C3241E]/15 absolute top-2 left-4"
+                      >
+                        “
+                      </span>
+                      <div className="relative z-10">
+                        <div className="flex items-center justify-between gap-2 flex-wrap mb-4">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-[#C3241E] text-white whitespace-nowrap">
+                              名言金句
+                            </span>
+                            {article.categories?.primary?.map((c) => (
+                              <span key={c} className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#FCEAEA] text-[#C3241E] whitespace-nowrap">
+                                {c}
+                              </span>
+                            ))}
+                            {article.categories?.secondary?.slice(0, 3).map((c) => (
+                              <span key={c} className="px-2 py-0.5 rounded-full text-[11px] bg-black/5 opacity-75 whitespace-nowrap">
+                                {c}
+                              </span>
+                            ))}
                           </div>
+                          {article.archivedAt ? (
+                            <span className="text-emerald-600 text-[11px] font-medium whitespace-nowrap">● 已本地归档</span>
+                          ) : null}
                         </div>
 
-                        <div className="flex items-center flex-wrap gap-1.5">
-                          <button
-                            onClick={() => onUpdatePrefs({ ...prefs, showNotes: !showNotes })}
-                            className={`px-2.5 py-1 rounded-full text-[11px] font-medium flex items-center gap-1 cursor-pointer transition whitespace-nowrap ${
-                              showNotes
-                                ? 'bg-white border border-[#E5D9C7] text-[#3A352E] hover:border-[#C3241E]'
-                                : 'bg-[#C3241E] text-white'
-                            }`}
-                          >
-                            {showNotes ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
-                            {showNotes ? '隐藏批注' : '显示批注'}
-                          </button>
-
-                          <div className="inline-flex items-center rounded-full bg-white border border-[#E5D9C7] overflow-hidden text-[11px]">
-                            <button
-                              onClick={() => jumpToNoteByIndex((activeNoteIdx <= 0 ? parsedArticle.noteList.length : activeNoteIdx) - 1, true)}
-                              className="px-2 py-1 hover:bg-[#FCEAEA] hover:text-[#C3241E] flex items-center cursor-pointer"
-                              title="上一处旁批"
-                            >
-                              <ChevronLeft className="w-3.5 h-3.5" />
-                            </button>
-                            <span className="px-1.5 text-[10px] font-medium text-[#76736B] tabular-nums">
-                              {activeNoteIdx >= 0 ? `${activeNoteIdx + 1}/${parsedArticle.noteList.length}` : `0/${parsedArticle.noteList.length}`}
+                        <h1 className="font-serif-zt text-xl sm:text-2xl font-bold leading-relaxed tracking-wide space-y-1.5 py-1">
+                          {parsedArticleTitle.lines.map((line, i) => (
+                            <span key={i} className="block">
+                              {line}
                             </span>
+                          ))}
+                        </h1>
+
+                        {article.subtitle && (
+                          <p className="mt-3 text-sm opacity-70 leading-relaxed whitespace-pre-line">
+                            {formatQuoteMultiline(article.subtitle)}
+                          </p>
+                        )}
+
+                        <div className="mt-5 pt-3.5 border-t border-current/10 flex items-center justify-between gap-3 flex-wrap">
+                          <span className="font-serif-zt text-sm opacity-75">
+                            —— {article.author || '纸条金句'}
+                          </span>
+                          <div className="no-print flex items-center gap-1.5 flex-wrap">
                             <button
-                              onClick={() => jumpToNoteByIndex(activeNoteIdx + 1, true)}
-                              className="px-2 py-1 hover:bg-[#FCEAEA] hover:text-[#C3241E] flex items-center cursor-pointer"
-                              title="下一处旁批"
+                              onClick={() => {
+                                navigator.clipboard?.writeText(parsedArticleTitle.multilineText);
+                                flashToast('已复制排版金句');
+                              }}
+                              className="px-2.5 py-1 rounded-full bg-black/[0.05] hover:bg-black/10 text-[11px] font-medium flex items-center gap-1 cursor-pointer transition"
                             >
-                              <ChevronRight className="w-3.5 h-3.5" />
+                              <Copy className="w-3 h-3" /> 复制金句
+                            </button>
+                            <button
+                              onClick={() =>
+                                onOpenPoster(parsedArticleTitle.multilineText, displayTitle, displayAuthor)
+                              }
+                              className="px-2.5 py-1 rounded-full bg-[#FCEAEA] text-[#C3241E] hover:bg-[#F7D4D3] text-[11px] font-medium flex items-center gap-1 cursor-pointer transition"
+                            >
+                              <Sparkles className="w-3 h-3" /> 制海报
+                            </button>
+                            <button
+                              onClick={() => {
+                                onAddExcerpt(parsedArticleTitle.multilineText, displayTitle, displayAuthor);
+                                flashToast('已收入本地摘抄本');
+                              }}
+                              className="px-2.5 py-1 rounded-full bg-black/[0.05] hover:bg-black/10 text-[11px] font-medium flex items-center gap-1 cursor-pointer transition"
+                            >
+                              <BookmarkPlus className="w-3 h-3" /> 摘抄
                             </button>
                           </div>
-
-                          <button
-                            onClick={() => setInlineNotesOpen((v) => !v)}
-                            className={`px-2.5 py-1 rounded-full text-[11px] font-medium flex items-center gap-1 cursor-pointer transition whitespace-nowrap ${
-                              inlineNotesOpen
-                                ? 'bg-[#1F1E1B] text-white'
-                                : 'bg-[#FCEAEA] text-[#C3241E] hover:bg-[#F8D6D5]'
-                            }`}
-                          >
-                            <BookOpen className="w-3 h-3" />
-                            {inlineNotesOpen ? '收起旁批列表' : '展开全部旁批'}
-                          </button>
                         </div>
                       </div>
-                    )}
-                  </header>
+                    </header>
+                  ) : (
+                    <header className="zt-post-header-enter text-center pb-5 mb-6 border-b border-current/10">
+                      <div className="flex items-center justify-center gap-2 flex-wrap mb-3">
+                        {article.categories?.primary?.map((c) => (
+                          <span key={c} className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-[#FCEAEA] text-[#C3241E] whitespace-nowrap">
+                            {c}
+                          </span>
+                        ))}
+                        {article.categories?.secondary?.slice(0, 3).map((c) => (
+                          <span key={c} className="px-2 py-0.5 rounded-full text-[11px] bg-black/5 opacity-75 whitespace-nowrap">
+                            {c}
+                          </span>
+                        ))}
+                      </div>
+                      <h1 className="font-serif-zt text-xl sm:text-2xl font-bold leading-snug">
+                        {parsedArticleTitle?.inlineText || article.title}
+                      </h1>
+                      {article.subtitle && (
+                        <p className="mt-2.5 text-sm opacity-65 leading-relaxed whitespace-pre-line">
+                          {parseZhitiaoTitle(article.subtitle).inlineText}
+                        </p>
+                      )}
+                      <div className="mt-3 flex items-center justify-center flex-wrap gap-x-3 gap-y-1 text-xs opacity-60">
+                        <span className="whitespace-nowrap shrink-0">{article.author || '纸条君'}</span>
+                        {article.wordCount ? <span className="whitespace-nowrap shrink-0">约 {article.wordCount} 字</span> : null}
+                        {article.archivedAt ? (
+                          <span className="text-emerald-600 opacity-100 font-medium whitespace-nowrap shrink-0">● 已本地归档</span>
+                        ) : null}
+                      </div>
+                      {parsedArticle.noteList.length > 0 && (
+                        <div className="no-print zt-note-controls mt-4 p-2.5 rounded-2xl bg-[#FAF6F0] text-[#3A352E] border border-[#EFE3D2] flex flex-wrap items-center justify-between gap-2 text-left">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="inline-flex items-center justify-center w-5 h-5 rounded-md bg-[#C3241E] text-white text-[11px] font-bold shrink-0">
+                              注
+                            </span>
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-[#9C1E19] truncate">
+                                名师旁批 · 共 {parsedArticle.noteList.length} 处
+                              </p>
+                              <p className="text-[10px] text-[#7A7165]">网页端可交互浏览，下载导出与打印自动过滤</p>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center flex-wrap gap-1.5">
+                            <button
+                              onClick={() => onUpdatePrefs({ ...prefs, showNotes: !showNotes })}
+                              className={`px-2.5 py-1 rounded-full text-[11px] font-medium flex items-center gap-1 cursor-pointer transition whitespace-nowrap ${
+                                showNotes
+                                  ? 'bg-white border border-[#E5D9C7] text-[#3A352E] hover:border-[#C3241E]'
+                                  : 'bg-[#C3241E] text-white'
+                              }`}
+                            >
+                              {showNotes ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                              {showNotes ? '隐藏批注' : '显示批注'}
+                            </button>
+
+                            <div className="inline-flex items-center rounded-full bg-white border border-[#E5D9C7] overflow-hidden text-[11px]">
+                              <button
+                                onClick={() => jumpToNoteByIndex((activeNoteIdx <= 0 ? parsedArticle.noteList.length : activeNoteIdx) - 1, true)}
+                                className="px-2 py-1 hover:bg-[#FCEAEA] hover:text-[#C3241E] flex items-center cursor-pointer"
+                                title="上一处旁批"
+                              >
+                                <ChevronLeft className="w-3.5 h-3.5" />
+                              </button>
+                              <span className="px-1.5 text-[10px] font-medium text-[#76736B] tabular-nums">
+                                {activeNoteIdx >= 0 ? `${activeNoteIdx + 1}/${parsedArticle.noteList.length}` : `0/${parsedArticle.noteList.length}`}
+                              </span>
+                              <button
+                                onClick={() => jumpToNoteByIndex(activeNoteIdx + 1, true)}
+                                className="px-2 py-1 hover:bg-[#FCEAEA] hover:text-[#C3241E] flex items-center cursor-pointer"
+                                title="下一处旁批"
+                              >
+                                <ChevronRight className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+
+                            <button
+                              onClick={() => setInlineNotesOpen((v) => !v)}
+                              className={`px-2.5 py-1 rounded-full text-[11px] font-medium flex items-center gap-1 cursor-pointer transition whitespace-nowrap ${
+                                inlineNotesOpen
+                                  ? 'bg-[#1F1E1B] text-white'
+                                  : 'bg-[#FCEAEA] text-[#C3241E] hover:bg-[#F8D6D5]'
+                              }`}
+                            >
+                              <BookOpen className="w-3 h-3" />
+                              {inlineNotesOpen ? '收起旁批列表' : '展开全部旁批'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </header>
+                  )}
 
                   {parsedArticle.noteList.length > 0 && inlineNotesOpen && (
                     <section className="no-print zt-inline-note-card mb-6 p-4 rounded-2xl bg-[#FAF8F3] text-[#1F1E1B] border border-[#EAE2D3] space-y-2.5">
@@ -1285,7 +1642,7 @@ export const ReaderPane: React.FC<Props> = ({
                   )}
 
                   <div
-                    className={`zt-article-body ${showNotes ? '' : 'zt-notes-hidden'}`}
+                    className={`zt-article-body zt-post-body-enter ${showNotes ? '' : 'zt-notes-hidden'}`}
                     style={{ fontSize: `${prefs.fontSize}px`, lineHeight: prefs.lineHeight }}
                     dangerouslySetInnerHTML={{ __html: parsedArticle.html }}
                   />
@@ -1295,7 +1652,7 @@ export const ReaderPane: React.FC<Props> = ({
               {/* POST VIEW */}
               {post && (
                 <>
-                  <header className="pb-4 mb-5 border-b border-current/10">
+                  <header className="zt-post-header-enter pb-4 mb-5 border-b border-current/10">
                     <div className="flex items-center gap-3 mb-3">
                       {post.avatar ? (
                         <img
@@ -1320,14 +1677,22 @@ export const ReaderPane: React.FC<Props> = ({
                     {post.conception && <h1 className="font-serif-zt text-xl font-bold leading-snug">{post.conception}</h1>}
                   </header>
 
-                  <div
-                    className="zt-article-body whitespace-pre-wrap"
-                    style={{ fontSize: `${prefs.fontSize}px`, lineHeight: prefs.lineHeight }}
-                  >
-                    {post.text.split(/\n+/).map((para, i) => (
-                      <p key={i} data-tts-idx={i}>{para}</p>
-                    ))}
-                  </div>
+                  {parsedPost.html ? (
+                    <div
+                      className="zt-article-body zt-post-body-enter"
+                      style={{ fontSize: `${prefs.fontSize}px`, lineHeight: prefs.lineHeight }}
+                      dangerouslySetInnerHTML={{ __html: parsedPost.html }}
+                    />
+                  ) : (
+                    <div
+                      className="zt-article-body zt-post-body-enter whitespace-pre-wrap"
+                      style={{ fontSize: `${prefs.fontSize}px`, lineHeight: prefs.lineHeight }}
+                    >
+                      {parsedPost.paragraphs.map((para, i) => (
+                        <p key={i} data-tts-idx={i}>{para}</p>
+                      ))}
+                    </div>
+                  )}
 
                   {post.images?.length > 0 && (
                     <div className="mt-6 grid grid-cols-2 sm:grid-cols-3 gap-2.5">
@@ -1383,7 +1748,7 @@ export const ReaderPane: React.FC<Props> = ({
               {/* TOPIC (EXAM QUESTION) VIEW */}
               {topic && (
                 <>
-                  <header className="mb-5">
+                  <header className="zt-post-header-enter mb-5">
                     {topic.tags && (
                       <span className="inline-block px-2.5 py-1 rounded-md text-xs font-medium bg-[#E8F4FA] text-[#1D7FA8] mb-3">
                         {topic.tags}
@@ -1450,7 +1815,7 @@ export const ReaderPane: React.FC<Props> = ({
                           <div
                             className={`zt-article-body ${showNotes ? '' : 'zt-notes-hidden'}`}
                             style={{ fontSize: `${prefs.fontSize}px`, lineHeight: prefs.lineHeight }}
-                            dangerouslySetInnerHTML={{ __html: parsedTopicExample.html || topic.aiExample.example }}
+                            dangerouslySetInnerHTML={{ __html: parsedTopicExample.html }}
                           />
                         </div>
                       )}
@@ -1462,15 +1827,26 @@ export const ReaderPane: React.FC<Props> = ({
           )}
         </div>
 
-        {/* Desktop / Popover Chapter Outline (TOC) */}
-        {tocList.length > 0 && (showToc || expanded) && (
+        {/* Desktop Inline Chapter Outline (TOC) */}
+        {tocList.length > 0 && showToc && (
           <aside className="no-print hidden lg:block w-56 shrink-0 border-l border-current/10 overflow-y-auto p-4">
-            <p className="text-xs font-bold opacity-60 mb-3">文章大纲</p>
+            <div className="flex items-center justify-between mb-3">
+              <p className="text-xs font-bold opacity-60">文章大纲 ({tocList.length})</p>
+              <button
+                type="button"
+                onClick={() => setShowToc(false)}
+                className="p-1 rounded-lg hover:bg-black/5 opacity-60 hover:opacity-100 cursor-pointer"
+                aria-label="关闭文章大纲"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
             <ul className="space-y-2">
               {tocList.map((item) => (
                 <li key={item.id}>
                   <button
-                    onClick={() => document.getElementById(item.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                    type="button"
+                    onClick={() => scrollToTocAnchor(item.id, false)}
                     className="text-left text-xs opacity-75 hover:opacity-100 hover:text-[#C3241E] leading-snug line-clamp-2 cursor-pointer"
                   >
                     {item.text}
@@ -1482,6 +1858,59 @@ export const ReaderPane: React.FC<Props> = ({
         )}
       </div>
 
+      {/* Mobile & Tablet Chapter Outline (TOC) Bottom Sheet */}
+      {tocList.length > 0 && showToc && (
+        <div
+          data-tour="reader-toc-sheet"
+          onClick={() => setShowToc(false)}
+          className="no-print lg:hidden absolute inset-0 z-30 bg-black/35 backdrop-blur-[1px] flex flex-col justify-end"
+          role="dialog"
+          aria-modal="true"
+          aria-label="文章大纲"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-h-[62%] rounded-t-3xl border-t shadow-2xl flex flex-col overflow-hidden pb-safe ${
+              prefs.theme === 'dark'
+                ? 'bg-[#1D1D21] border-white/10 text-white'
+                : prefs.theme === 'parchment'
+                ? 'bg-[#F8F1DE] border-[#E2D6BA] text-[#2B2419]'
+                : 'bg-white border-[#EBE8E0] text-[#1F1E1B]'
+            }`}
+          >
+            <div className="px-5 py-3.5 border-b border-current/10 flex items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2">
+                <List className="w-4 h-4 text-[#C3241E]" />
+                <span className="text-sm font-bold">文章大纲</span>
+                <span className="text-[11px] opacity-55">({tocList.length})</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowToc(false)}
+                className="p-1.5 rounded-full hover:bg-black/10 cursor-pointer"
+                aria-label="关闭文章大纲"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <ul className="overflow-y-auto px-3 py-2.5 space-y-1">
+              {tocList.map((item, idx) => (
+                <li key={item.id}>
+                  <button
+                    type="button"
+                    onClick={() => scrollToTocAnchor(item.id, true)}
+                    className="w-full px-3 py-2.5 rounded-xl text-left text-xs sm:text-[13px] hover:bg-[#FCEAEA]/60 active:bg-[#FCEAEA] hover:text-[#C3241E] flex items-start gap-2.5 leading-snug cursor-pointer transition"
+                  >
+                    <span className="text-[10px] font-mono opacity-45 mt-0.5 shrink-0">{String(idx + 1).padStart(2, '0')}</span>
+                    <span className="line-clamp-2">{item.text}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
+
       {/* Bottom Action Bar (Matching Original App Detail Bar + Download/Basket) */}
       {!loading && !err && (
         <div
@@ -1491,6 +1920,7 @@ export const ReaderPane: React.FC<Props> = ({
         >
           <div className="flex items-center gap-2 min-w-0">
             <button
+              data-tour="reader-basket-btn"
               onClick={() =>
                 onToggleBasket({ kind: target.kind, id: target.id, title: displayTitle, subtitle: displaySubtitle, coverPic: displayCover })
               }
@@ -1500,22 +1930,6 @@ export const ReaderPane: React.FC<Props> = ({
             >
               {isInBasket ? <Check className="w-3.5 h-3.5 text-[#D3AF66] shrink-0" /> : <Plus className="w-3.5 h-3.5 shrink-0" />}
               {isInBasket ? '已在下载篮' : '下载篮'}
-            </button>
-
-            <button
-              onClick={() => {
-                setShowDownloadMenu(false);
-                setShowPrefs(false);
-                onOpenPoster(
-                  (article?.subtitle || post?.text?.slice(0, 120) || topic?.topic?.slice(0, 120) || displayTitle).trim(),
-                  displayTitle,
-                  displayAuthor
-                );
-              }}
-              className="px-3 py-1.5 rounded-full text-xs bg-black/5 hover:bg-black/10 hidden sm:flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Sparkles className="w-3.5 h-3.5 text-[#C3241E] shrink-0" />
-              金句海报
             </button>
           </div>
 
@@ -1533,6 +1947,7 @@ export const ReaderPane: React.FC<Props> = ({
 
             {exposure.audio_tts && (
               <button
+                data-tour="reader-listen-btn"
                 onClick={handleListen}
                 disabled={audioLoading}
                 className="flex flex-col items-center gap-0.5 cursor-pointer whitespace-nowrap"
@@ -1545,129 +1960,135 @@ export const ReaderPane: React.FC<Props> = ({
         </div>
       )}
 
-      {/* App-Faithful Essay Commentary Modal ("注" 旁批解析) */}
-      {activeNote && (
-        <div
-          onClick={() => setActiveNote(null)}
-          className="no-print fixed inset-0 z-[65] bg-black/45 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
-        >
+      {/* App-Faithful Essay Commentary Modal ("注" 旁批解析) — portaled to body to escape will-change stacking contexts */}
+      {activeNote &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-lg bg-white text-[#1F1E1B] rounded-t-3xl sm:rounded-3xl shadow-2xl border border-[#EBE8E0] overflow-hidden max-h-[82dvh] flex flex-col"
+            onClick={() => setActiveNote(null)}
+            className="no-print fixed inset-0 z-[65] bg-black/45 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
           >
-            <div className="px-5 py-3.5 border-b border-[#F0EDE6] flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <span
-                  className={`inline-flex items-center justify-center px-2 py-0.5 rounded-md text-xs font-bold text-white shrink-0 whitespace-nowrap ${
-                    activeNote.color === '2'
-                      ? 'bg-[#1D7FA8]'
-                      : activeNote.color === '3'
-                      ? 'bg-[#B87D14]'
-                      : 'bg-[#C3241E]'
-                  }`}
-                >
-                  注
-                </span>
-                <h3 className="font-serif-zt font-bold text-base truncate">{activeNote.title}</h3>
-                {currentNoteList.length > 1 && activeNoteIdx >= 0 && (
-                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#F2F0EA] text-[#76736B] font-medium tabular-nums shrink-0">
-                    {activeNoteIdx + 1} / {currentNoteList.length}
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:max-w-lg bg-white text-[#1F1E1B] rounded-t-3xl sm:rounded-3xl shadow-2xl border border-[#EBE8E0] overflow-hidden max-h-[82dvh] flex flex-col"
+            >
+              <div className="px-5 py-3.5 border-b border-[#F0EDE6] flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    className={`inline-flex items-center justify-center px-2 py-0.5 rounded-md text-xs font-bold text-white shrink-0 whitespace-nowrap ${
+                      activeNote.color === '2'
+                        ? 'bg-[#1D7FA8]'
+                        : activeNote.color === '3'
+                        ? 'bg-[#B87D14]'
+                        : 'bg-[#C3241E]'
+                    }`}
+                  >
+                    注
                   </span>
-                )}
-              </div>
-              <button
-                onClick={() => setActiveNote(null)}
-                className="p-1.5 rounded-full hover:bg-black/5 text-[#76736B] cursor-pointer shrink-0"
-                aria-label="关闭解析"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-5 overflow-y-auto space-y-4">
-              {activeNote.quote && (
-                <div className="p-3.5 rounded-2xl bg-[#FAF8F3] border-l-3 border-[#C3241E]/60">
-                  <p className="text-xs text-[#5E5B54] leading-relaxed font-serif-zt line-clamp-4">
-                    “{activeNote.quote}”
-                  </p>
+                  <h3 className="font-serif-zt font-bold text-base truncate">{activeNote.title}</h3>
+                  {currentNoteList.length > 1 && activeNoteIdx >= 0 && (
+                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#F2F0EA] text-[#76736B] font-medium tabular-nums shrink-0">
+                      {activeNoteIdx + 1} / {currentNoteList.length}
+                    </span>
+                  )}
                 </div>
-              )}
-              <div className="text-sm leading-relaxed text-[#1F1E1B] whitespace-pre-line font-serif-zt">
-                {activeNote.content}
+                <button
+                  onClick={() => setActiveNote(null)}
+                  className="p-1.5 rounded-full hover:bg-black/5 text-[#76736B] cursor-pointer shrink-0"
+                  aria-label="关闭解析"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
-            </div>
 
-            <div className="px-5 py-3 bg-[#FAF9F6] border-t border-[#F0EDE6] flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-1.5 flex-wrap">
-                {currentNoteList.length > 1 && (
-                  <div className="inline-flex items-center rounded-full bg-white border border-[#E5E1D6] overflow-hidden text-xs mr-1">
-                    <button
-                      onClick={() => jumpToNoteByIndex((activeNoteIdx <= 0 ? currentNoteList.length : activeNoteIdx) - 1, true)}
-                      className="px-2.5 py-1.5 hover:bg-[#FCEAEA] hover:text-[#C3241E] flex items-center gap-0.5 cursor-pointer whitespace-nowrap"
-                    >
-                      <ChevronLeft className="w-3.5 h-3.5" /> 上一处
-                    </button>
-                    <span className="w-px h-3.5 bg-[#E5E1D6]" />
-                    <button
-                      onClick={() => jumpToNoteByIndex(activeNoteIdx + 1, true)}
-                      className="px-2.5 py-1.5 hover:bg-[#FCEAEA] hover:text-[#C3241E] flex items-center gap-0.5 cursor-pointer whitespace-nowrap"
-                    >
-                      下一处 <ChevronRight className="w-3.5 h-3.5" />
-                    </button>
+              <div className="p-5 overflow-y-auto space-y-4">
+                {activeNote.quote && (
+                  <div className="p-3.5 rounded-2xl bg-[#FAF8F3] border-l-3 border-[#C3241E]/60">
+                    <p className="text-xs text-[#5E5B54] leading-relaxed font-serif-zt line-clamp-4">
+                      “{activeNote.quote}”
+                    </p>
                   </div>
                 )}
+                <div className="text-sm leading-relaxed text-[#1F1E1B] whitespace-pre-line font-serif-zt">
+                  {activeNote.content}
+                </div>
+              </div>
+
+              <div className="px-5 py-3 bg-[#FAF9F6] border-t border-[#F0EDE6] flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {currentNoteList.length > 1 && (
+                    <div className="inline-flex items-center rounded-full bg-white border border-[#E5E1D6] overflow-hidden text-xs mr-1">
+                      <button
+                        onClick={() => jumpToNoteByIndex((activeNoteIdx <= 0 ? currentNoteList.length : activeNoteIdx) - 1, true)}
+                        className="px-2.5 py-1.5 hover:bg-[#FCEAEA] hover:text-[#C3241E] flex items-center gap-0.5 cursor-pointer whitespace-nowrap"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" /> 上一处
+                      </button>
+                      <span className="w-px h-3.5 bg-[#E5E1D6]" />
+                      <button
+                        onClick={() => jumpToNoteByIndex(activeNoteIdx + 1, true)}
+                        className="px-2.5 py-1.5 hover:bg-[#FCEAEA] hover:text-[#C3241E] flex items-center gap-0.5 cursor-pointer whitespace-nowrap"
+                      >
+                        下一处 <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+                  <button
+                    onClick={() => {
+                      navigator.clipboard?.writeText(activeNote.content);
+                      flashToast('已复制旁批解析');
+                    }}
+                    className="px-3 py-1.5 rounded-full bg-white border border-[#E5E1D6] hover:border-[#C3241E] text-xs font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  >
+                    <Copy className="w-3.5 h-3.5" /> 复制解析
+                  </button>
+                  <button
+                    onClick={() => {
+                      const combined = activeNote.quote
+                        ? `${activeNote.quote}\n【${activeNote.title}】${activeNote.content}`
+                        : `【${activeNote.title}】${activeNote.content}`;
+                      onAddExcerpt(combined, displayTitle, displayAuthor);
+                      setActiveNote(null);
+                      flashToast('已连同原文收入摘抄本');
+                    }}
+                    className="px-3 py-1.5 rounded-full bg-[#FCEAEA] text-[#C3241E] hover:bg-[#F7D4D3] text-xs font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  >
+                    <BookmarkPlus className="w-3.5 h-3.5" /> 收入摘抄
+                  </button>
+                </div>
                 <button
-                  onClick={() => {
-                    navigator.clipboard?.writeText(activeNote.content);
-                    flashToast('已复制旁批解析');
-                  }}
-                  className="px-3 py-1.5 rounded-full bg-white border border-[#E5E1D6] hover:border-[#C3241E] text-xs font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  onClick={() => setActiveNote(null)}
+                  className="px-4 py-1.5 rounded-full bg-[#1F1E1B] text-white text-xs font-medium cursor-pointer whitespace-nowrap"
                 >
-                  <Copy className="w-3.5 h-3.5" /> 复制解析
-                </button>
-                <button
-                  onClick={() => {
-                    const combined = activeNote.quote
-                      ? `${activeNote.quote}\n【${activeNote.title}】${activeNote.content}`
-                      : `【${activeNote.title}】${activeNote.content}`;
-                    onAddExcerpt(combined, displayTitle, displayAuthor);
-                    setActiveNote(null);
-                    flashToast('已连同原文收入摘抄本');
-                  }}
-                  className="px-3 py-1.5 rounded-full bg-[#FCEAEA] text-[#C3241E] hover:bg-[#F7D4D3] text-xs font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                >
-                  <BookmarkPlus className="w-3.5 h-3.5" /> 收入摘抄
+                  知道了
                 </button>
               </div>
-              <button
-                onClick={() => setActiveNote(null)}
-                className="px-4 py-1.5 rounded-full bg-[#1F1E1B] text-white text-xs font-medium cursor-pointer whitespace-nowrap"
-              >
-                知道了
-              </button>
             </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
 
-      {/* Image Lightbox */}
-      {lightboxUrl && (
-        <div
-          onClick={() => setLightboxUrl('')}
-          className="fixed inset-0 z-[65] bg-black/85 flex items-center justify-center p-4 cursor-zoom-out"
-        >
-          <button onClick={() => setLightboxUrl('')} className="absolute top-4 right-4 p-2 rounded-full bg-white/15 text-white cursor-pointer">
-            <X className="w-5 h-5" />
-          </button>
-          <img
-            src={mediaSrc(lightboxUrl)}
-            onError={(e) => handleImgError(e, lightboxUrl)}
-            referrerPolicy="no-referrer"
-            alt=""
-            className="max-w-full max-h-[90vh] object-contain rounded-xl"
-          />
-        </div>
-      )}
+      {/* Image Lightbox — portaled to body */}
+      {lightboxUrl &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            onClick={() => setLightboxUrl('')}
+            className="fixed inset-0 z-[65] bg-black/85 flex items-center justify-center p-4 cursor-zoom-out"
+          >
+            <button onClick={() => setLightboxUrl('')} className="absolute top-4 right-4 p-2 rounded-full bg-white/15 text-white cursor-pointer">
+              <X className="w-5 h-5" />
+            </button>
+            <img
+              src={mediaSrc(lightboxUrl)}
+              onError={(e) => handleImgError(e, lightboxUrl)}
+              referrerPolicy="no-referrer"
+              alt=""
+              className="max-w-full max-h-[90vh] object-contain rounded-xl"
+            />
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

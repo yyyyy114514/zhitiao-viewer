@@ -5,12 +5,12 @@
 <h1>纸条阅览器 · zhitiao-viewer</h1>
 
 <p>
-  <strong>登录自有「作文纸条」付费会员账号，提供多端沉浸阅览、客户端长图生成与全格式离线导出服务</strong>
+  <strong>登录自有「作文纸条」付费会员账号，提供多端沉浸阅览、客户端长图生成与全格式下载导出服务</strong>
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Version-1.0-C3241E?style=flat-square" alt="Version 1.0" />
-  <img src="https://img.shields.io/badge/Node.js-%E2%89%A518%20(%E9%9B%B6%E5%A4%96%E9%83%A8%E4%BE%9D%E8%B5%96)-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js Zero-Dep" />
+  <img src="https://img.shields.io/badge/Version-1.0.1-C3241E?style=flat-square" alt="Version 1.0.1" />
+  <img src="https://img.shields.io/badge/Node.js-%E2%89%A522.5%20(%E9%9B%B6%E5%A4%96%E9%83%A8%E4%BE%9D%E8%B5%96)-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.5 Zero-Dep" />
   <img src="https://img.shields.io/badge/React-19%20%2B%20Tailwind%20v4-1D7FA8?style=flat-square&logo=react&logoColor=white" alt="React 19" />
   <img src="https://img.shields.io/badge/Archive-SQLite%20FTS5-003B57?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite FTS5" />
   <img src="https://img.shields.io/badge/Cloudflare%20Tunnel-Ready-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Tunnel Ready" />
@@ -18,6 +18,7 @@
 </p>
 
 <p>
+  <a href="#界面预览">界面预览</a> •
   <a href="#核心特性">核心特性</a> •
   <a href="#系统架构">系统架构</a> •
   <a href="#快速开始">快速开始</a> •
@@ -34,6 +35,19 @@
 > **必须使用已开通「作文纸条 VIP 付费会员」的自有账号登录！**
 >
 > 本项目仅作为你个人自有账号的 Web 阅览与本地归档客户端，**不提供任何破解、绕过付费或免费解锁会员内容的功能**。作文纸条的绝大部分高分范文、名师「注」旁批解析、范文月刊、精选合集与真题深度解析均属于付费会员专享内容——未开通 VIP 付费会员的账号无法拉取完整付费正文与解析。
+
+---
+
+## 界面预览
+
+| 模块 | 核心交互与展示亮点 |
+| --- | --- |
+| **首页 · 日新** | 每日主题长文、金句摘抄与历史日历任意日期回溯，支持无封面素材自动生成金句排版卡片 |
+| **发现 · 8 大频道** | 精选 / 范文 / 真题 / 技法 / 时评 / 人物 / 金句 / 练笔无限滚动瀑布流，按学段自动加权 |
+| **文库 · 合集与月刊** | 精选合集书架、小学/初中/高中/全学段范文月刊、阶段学习计划与速记闪卡，支持整本客户端打包 |
+| **沉浸阅读器** | 纸张主题、11 款离线云端字体、范文「注」名师旁批交互、移动端底部大纲抽屉、原声 MP3/TTS 听书 |
+| **下载篮与导出** | 可拖拽吸边悬浮球、100% 客户端本地生成多格式（PDF / MD / HTML / TXT / MP3 / 教室大屏长图） |
+| **隐蔽管理控制台** | 一次性启动票据免密接入、AES-256-GCM 账号库、暴露面预设、访客口令/邀请码门禁、全库归档备份 |
 
 ---
 
@@ -80,14 +94,14 @@ flowchart LR
 
 ### 方式一：免安装独立运行版（推荐，直接打开即用）
 
-前往本仓库的 **[GitHub Releases](https://github.com/yyyyy114514/zhitiao-viewer/releases)** 下载对应压缩包：
-- **Windows 开箱即用独立版（`zhitiao-viewer-v1.0.0-win-x64.zip`）**：内置官方签名 Node 运行时与已编译前端，**无需安装 Node.js / npm**。解压后直接双击 **`启动纸条阅览器.bat`**（或无黑框版本 **`后台静默启动.vbs`**），会自动启动本地服务并打开浏览器。首次启动会直接打开管理后台并在窗口显示初始管理员密码，登录你的纸条付费 VIP 账号即可使用。
-- **全平台免编译轻量包（`zhitiao-viewer-v1.0.0-prebuilt.zip`）**：适合已安装 Node.js `>= 22` 的 Windows / macOS / Linux 用户，解压即运行 `node api/server.js --open`（或执行 `./start.sh`），无需编译前端。
+前往本仓库的 **[GitHub Releases](https://github.com/yyyyy114514/zhitiao-viewer/releases/latest)** 下载对应版本：
+- **Windows 单文件独立版（`zhitiao-viewer-v1.0.1-win-x64.exe`）**：基于 Node.js 原生单文件可执行封装 + Windows 原生 LZMS 压缩（~25.5 MB），内置服务端与已编译前端，**无需安装 Node.js / npm，也无需解压**。放到任意文件夹后直接双击运行，即自动启动本地服务、打开浏览器并在同目录生成 `data/` 数据目录（首次启动通过本机一次性引导票据自动进入管理后台并在窗口与 `data/ADMIN_BOOTSTRAP.txt` 输出初始凭据，修改密码后自动删除引导文件；无界面/自托管部署可加 `--no-open` 参数）。
+- **全平台免编译轻量包（`zhitiao-viewer-v1.0.1-prebuilt.zip`）**：适合已安装 Node.js `>= 22.5` 的 Windows / macOS / Linux 用户，解压即运行 `node api/server.js --open`（或执行 `./start.sh`），无需编译前端。
 
 ### 方式二：从源码自行构建
 
 #### 环境要求
-- **Node.js `>= 18`**（建议 Node 22+ / 24+，服务端使用 Node 内置 `node:sqlite`）
+- **Node.js `>= 22.5`**（强制依赖 Node 内置 `node:sqlite`，推荐使用 Node 22.5+ / 24+）
 - **一个已开通「作文纸条 VIP 付费会员」的自有账号**
 
 ### 1. 克隆仓库并构建前端
@@ -131,7 +145,8 @@ node server.js
 | 配置项 | 说明 |
 | --- | --- |
 | **功能开放预设** | `self_full` 自用全开 / `shared_readonly` 对外只读 / `offline_vault` 纯离线本地归档 |
-| **访客门禁** | 支持 `open` 公开、`passcode` 统一口令、`invite` 邀请码 |
+| **访客门禁** | 支持 `open` 公开、`passcode` 统一口令、`invite` 小时级有效期与次数限制的多邀请码门禁 |
+| **本机邀请码 API** | 仅限 `127.0.0.1` 直连免鉴权调用 `POST http://127.0.0.1:8787/api/local/invites`（支持 `hours`/`maxUses`/`note`），经 Tunnel 或公网自动 `403` 拦截 |
 | **后台访问策略** | 支持 `localhost_only` 仅本机直连与 `public_stealth` 自定义路径公网访问 |
 | **定时清缓存** | 支持配置自动清理周期、缓存保留天数与磁盘占用上限 |
 | **全库归档与导出** | 支持导入本地归档、后台预热入库以及全库 ZIP 导出 |
@@ -164,8 +179,13 @@ zhitiao-viewer/
 ├── web/                     # React 19 + TypeScript + Tailwind CSS v4 前端源码
 │   └── src/
 │       ├── pages/           # 首页 / 发现 / 文库 / 搜索 / 书房 / 管理后台
-│       ├── components/      # 阅读器、图片导出弹窗、金句海报、设置弹窗
+│       ├── components/      # 阅读器、图片导出弹窗、金句海报、设置弹窗、吸边悬浮球
 │       └── lib/             # 客户端图片排版引擎、云端字体缓存、无限滚动与多格式导出
+├── scripts/                 # 自动化发布与打包脚本（Node SEA + Win32 LZMS 启动器）
+│   ├── build-release.js     # 单文件 .exe 与跨平台 --prebuilt-only 打包及防泄露校验
+│   ├── win-launcher.c       # Win32 Unicode 原生 LZMS 解压启动器
+│   └── lzms-pack.c          # 构建期 Windows Cabinet.dll LZMS 压缩器
+├── release/                 # 发布产物输出目录（.exe、-prebuilt.zip、SHA256SUMS.txt）
 ├── README.md
 └── LICENSE
 ```
@@ -187,3 +207,11 @@ node api/selftest.js
 1. **本项目仅供个人学习、研究与使用个人自有「作文纸条」付费会员账号进行跨设备阅览和资料整理，严禁用于任何商业用途、公开二次分发付费内容或大规模恶意爬取。**
 2. 本项目与「作文纸条」官方无任何隶属或合作关系，所有文章、范文、解析与图片的知识产权归原作者及原平台所有。
 3. 使用本项目产生的一切风险与责任由部署者自行承担；若原平台接口协议调整导致部分功能失效，请以官方 App 为准。
+
+---
+
+## 致谢与社区认可
+
+感谢 **[LINUX DO](https://linux.do)** 开放、纯粹的技术交流氛围与 AI 实践分享：
+
+> **学ai，上L站！-- [linux.do](https://linux.do)**

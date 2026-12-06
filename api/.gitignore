@@ -3,6 +3,9 @@ auth-state.json
 index-store.json
 data/
 public/
+dump/
+app-traffic/
+report-*.json
 server.log
 node_modules/
 out_article.html
