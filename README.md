@@ -40,6 +40,57 @@
 
 ## 界面预览
 
+### 桌面端双栏工作台与大屏讲义生成（PC）
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="./docs/screenshots/pc-home-notes.png"><img src="./docs/screenshots/pc-home-notes.png" alt="桌面端首页日新与范文名师旁批双栏对照" width="100%" /></a>
+      <br /><sub><b>首页「日新」+ 范文「注」名师旁批双栏阅读</b></sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="./docs/screenshots/pc-discover-theme.png"><img src="./docs/screenshots/pc-discover-theme.png" alt="桌面端发现频道瀑布流与羊皮纸护眼主题" width="100%" /></a>
+      <br /><sub><b>发现 8 大频道瀑布流 + 温润羊皮纸阅读主题</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="./docs/screenshots/pc-library-monthly.png"><img src="./docs/screenshots/pc-library-monthly.png" alt="桌面端文库范文月刊书架与全学段筛选" width="100%" /></a>
+      <br /><sub><b>文库「范文月刊」全学段拟物书架 + 双栏精读</b></sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="./docs/screenshots/pc-image-export.png"><img src="./docs/screenshots/pc-image-export.png" alt="纯客户端教室大屏 1080P 三栏讲义长图生成器" width="100%" /></a>
+      <br /><sub><b>纯客户端「教室大屏 1080P」三栏讲义长图生成器</b></sub>
+    </td>
+  </tr>
+</table>
+
+### 手机端竖屏阅读与掌上导出（Mobile）
+
+<table>
+  <tr>
+    <td width="25%" align="center">
+      <a href="./docs/screenshots/mobile-home.png"><img src="./docs/screenshots/mobile-home.png" alt="手机端首页日新与每日一句" width="100%" /></a>
+      <br /><sub><b>首页「日新」与金句卡</b></sub>
+    </td>
+    <td width="25%" align="center">
+      <a href="./docs/screenshots/mobile-reader-notes.png"><img src="./docs/screenshots/mobile-reader-notes.png" alt="手机端范文名师旁批弹窗" width="100%" /></a>
+      <br /><sub><b>范文「注」名师旁批弹窗</b></sub>
+    </td>
+    <td width="25%" align="center">
+      <a href="./docs/screenshots/mobile-reader-toc.png"><img src="./docs/screenshots/mobile-reader-toc.png" alt="手机端底部文章章节大纲抽屉" width="100%" /></a>
+      <br /><sub><b>移动端文章章节大纲抽屉</b></sub>
+    </td>
+    <td width="25%" align="center">
+      <a href="./docs/screenshots/mobile-basket-drawer.png"><img src="./docs/screenshots/mobile-basket-drawer.png" alt="手机端悬浮下载篮本地极速打包" width="100%" /></a>
+      <br /><sub><b>悬浮下载篮本地多格式打包</b></sub>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary>各功能模块交互亮点总览</summary>
+
 | 模块 | 核心交互与展示亮点 |
 | --- | --- |
 | **首页 · 日新** | 每日主题长文、金句摘抄与历史日历任意日期回溯，支持无封面素材自动生成金句排版卡片 |
@@ -48,6 +99,8 @@
 | **沉浸阅读器** | 纸张主题、11 款离线云端字体、范文「注」名师旁批交互、移动端底部大纲抽屉、原声 MP3/TTS 听书 |
 | **下载篮与导出** | 可拖拽吸边悬浮球、100% 客户端本地生成多格式（PDF / MD / HTML / TXT / MP3 / 教室大屏长图） |
 | **隐蔽管理控制台** | 一次性启动票据免密接入、AES-256-GCM 账号库、暴露面预设、访客口令/邀请码门禁、全库归档备份 |
+
+</details>
 
 ---
 
@@ -185,6 +238,7 @@ zhitiao-viewer/
 │   ├── build-release.js     # 单文件 .exe 与跨平台 --prebuilt-only 打包及防泄露校验
 │   ├── win-launcher.c       # Win32 Unicode 原生 LZMS 解压启动器
 │   └── lzms-pack.c          # 构建期 Windows Cabinet.dll LZMS 压缩器
+├── docs/screenshots/        # README 桌面端（PC）与手机端（Mobile）界面预览图
 ├── release/                 # 发布产物输出目录（.exe、-prebuilt.zip、SHA256SUMS.txt）
 ├── README.md
 └── LICENSE
