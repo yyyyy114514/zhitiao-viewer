@@ -868,7 +868,7 @@ export const SiteSettingsModal: React.FC<Props> = ({
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="font-serif-zt font-bold text-sm text-[#1F1E1B]">纸条阅览器</span>
                   <span className="px-2 py-0.5 rounded-full bg-[#FCEAEA] text-[#C3241E] text-[10px] font-semibold whitespace-nowrap">
-                    版本 1.0.1
+                    版本 1.0.2
                   </span>
                 </div>
                 <p className="text-[11px] text-[#76736B] mt-0.5 leading-snug">
@@ -896,7 +896,7 @@ export const SiteSettingsModal: React.FC<Props> = ({
 
         {/* Footer */}
         <div className="px-5 py-3 bg-white border-t border-[#EBE8E0] flex items-center justify-between shrink-0">
-          <span className="text-[11px] text-[#9A968C]">纸条阅览器 · 版本 1.0.1</span>
+          <span className="text-[11px] text-[#9A968C]">纸条阅览器 · 版本 1.0.2</span>
           <button
             onClick={onClose}
             className="px-5 py-1.5 rounded-full bg-[#1F1E1B] text-white text-xs font-medium cursor-pointer hover:bg-black transition"

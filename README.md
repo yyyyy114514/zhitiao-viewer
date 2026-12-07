@@ -9,7 +9,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Version-1.0.1-C3241E?style=flat-square" alt="Version 1.0.1" />
+  <img src="https://img.shields.io/badge/Version-1.0.2-C3241E?style=flat-square" alt="Version 1.0.2" />
   <img src="https://img.shields.io/badge/Node.js-%E2%89%A522.5%20(%E9%9B%B6%E5%A4%96%E9%83%A8%E4%BE%9D%E8%B5%96)-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.5 Zero-Dep" />
   <img src="https://img.shields.io/badge/React-19%20%2B%20Tailwind%20v4-1D7FA8?style=flat-square&logo=react&logoColor=white" alt="React 19" />
   <img src="https://img.shields.io/badge/Archive-SQLite%20FTS5-003B57?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite FTS5" />
@@ -148,8 +148,8 @@ flowchart LR
 ### 方式一：免安装独立运行版（推荐，直接打开即用）
 
 前往本仓库的 **[GitHub Releases](https://github.com/yyyyy114514/zhitiao-viewer/releases/latest)** 下载对应版本：
-- **Windows 单文件独立版（`zhitiao-viewer-v1.0.1-win-x64.exe`）**：基于 Node.js 原生单文件可执行封装 + Windows 原生 LZMS 压缩（~25.5 MB），内置服务端与已编译前端，**无需安装 Node.js / npm，也无需解压**。放到任意文件夹后直接双击运行，即自动启动本地服务、打开浏览器并在同目录生成 `data/` 数据目录（首次启动通过本机一次性引导票据自动进入管理后台并在窗口与 `data/ADMIN_BOOTSTRAP.txt` 输出初始凭据，修改密码后自动删除引导文件；无界面/自托管部署可加 `--no-open` 参数）。
-- **全平台免编译轻量包（`zhitiao-viewer-v1.0.1-prebuilt.zip`）**：适合已安装 Node.js `>= 22.5` 的 Windows / macOS / Linux 用户，解压即运行 `node api/server.js --open`（或执行 `./start.sh`），无需编译前端。
+- **Windows 单文件独立版（`zhitiao-viewer-v1.0.2-win-x64.exe`）**：基于 Node.js 原生单文件可执行封装 + Windows 原生 LZMS 压缩（~25.5 MB），内置服务端与已编译前端，**无需安装 Node.js / npm，也无需解压**。放到任意文件夹后直接双击运行，即自动启动本地服务、打开浏览器并在同目录生成 `data/` 数据目录（首次启动通过本机一次性引导票据自动进入管理后台并在窗口与 `data/ADMIN_BOOTSTRAP.txt` 输出初始凭据，修改密码后自动删除引导文件；无界面/自托管部署可加 `--no-open` 参数）。
+- **全平台免编译轻量包（`zhitiao-viewer-v1.0.2-prebuilt.zip`）**：适合已安装 Node.js `>= 22.5` 的 Windows / macOS / Linux 用户，解压即运行 `node api/server.js --open`（或执行 `./start.sh`），无需编译前端。
 
 ### 方式二：从源码自行构建
 

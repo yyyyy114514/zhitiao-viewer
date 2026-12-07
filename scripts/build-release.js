@@ -18,7 +18,7 @@ const cliArgs = process.argv.slice(2);
 const PREBUILT_ONLY = cliArgs.includes('--prebuilt-only');
 const SKIP_WEB_BUILD = cliArgs.includes('--skip-web-build');
 const rawVersionArg = cliArgs.find((a) => !a.startsWith('--'));
-const pkgVersion = JSON.parse(fs.readFileSync(path.join(API_DIR, 'package.json'), 'utf8')).version || '1.0.1';
+const pkgVersion = JSON.parse(fs.readFileSync(path.join(API_DIR, 'package.json'), 'utf8')).version || '1.0.2';
 const VERSION = (rawVersionArg || `v${pkgVersion}`).replace(/^v?/, 'v');
 
 function latestMtimeInPath(targetPath) {
