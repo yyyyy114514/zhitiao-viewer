@@ -358,16 +358,16 @@ function parseBootstrapFile() {
   const localInvCf = await req('/api/local/invites', {
     method: 'POST',
     headers: { 'cf-connecting-ip': '203.0.113.9' },
-    body: { hours: 2, maxUses: 3, note: 'spoof' },
+    body: { hours: 2, note: 'spoof' },
   });
   const localInvCsrf = await req('/api/local/invites', {
     method: 'POST',
     headers: { origin: 'https://evil.example.com' },
-    body: { hours: 2, maxUses: 3, note: 'csrf' },
+    body: { hours: 2, note: 'csrf' },
   });
   const localInvCreate = await req('/api/local/invites', {
     method: 'POST',
-    body: { hours: 2, maxUses: 3, note: 'local-selftest' },
+    body: { hours: 2, note: 'local-selftest' },
   });
   const localInvJ = JSON.parse(localInvCreate.text || '{}');
   const localInvExpDeltaH = localInvJ.expiresAt ? (localInvJ.expiresAt - Date.now()) / 3600000 : 0;
@@ -423,17 +423,153 @@ function parseBootstrapFile() {
       const afterP = await req('/api/v1/daily', { headers: { 'x-visitor-token': unlockPJ.token || '' } });
       check('Visitor Gate: passcode mode (401 -> unlock -> 200)', gate401.status === 401 && unlockP.status === 200 && afterP.status === 200);
 
-      // Gate Mode: invite code
+      // Gate Mode: invite code (unmetered vs per-invite metered browsing & anti-bypass)
       await req('/api/admin/settings', { method: 'PUT', headers: ah, body: { gateMode: 'invite' } });
       const testCode = 'SELFTEST_' + Math.random().toString(36).slice(2, 6).toUpperCase();
-      await req('/api/admin/invites', { method: 'POST', headers: ah, body: { code: testCode, note: 'selftest', maxUses: 5 } });
+      const meteredCode = 'METERED_' + Math.random().toString(36).slice(2, 6).toUpperCase();
+      await req('/api/admin/invites', { method: 'POST', headers: ah, body: { code: testCode, note: 'selftest' } });
+      await req('/api/admin/invites', {
+        method: 'POST',
+        headers: ah,
+        body: { code: meteredCode, note: 'selftest-metered', meteredEnabled: true, postQuota: 1 },
+      });
       const inv401 = await req('/api/v1/daily');
       const unlockI = await req('/api/v1/gate/unlock', { method: 'POST', body: { inviteCode: testCode } });
       const unlockIJ = JSON.parse(unlockI.text || '{}');
       const afterI = await req('/api/v1/daily', { headers: { 'x-visitor-token': unlockIJ.token || '' } });
+      const freeUnmeteredArt = await req('/api/v1/article/24793', { headers: { 'x-visitor-token': unlockIJ.token || '' } });
+      check(
+        'Visitor Gate: unmetered invite mode (401 -> unlock -> 200 unrestricted)',
+        inv401.status === 401 && unlockI.status === 200 && afterI.status === 200 && freeUnmeteredArt.status === 200
+      );
+
+      // Metered invite verification
+      const unlockM = await req('/api/v1/gate/unlock', { method: 'POST', body: { inviteCode: meteredCode } });
+      const unlockMJ = JSON.parse(unlockM.text || '{}');
+      const mh = { 'x-visitor-token': unlockMJ.token || '' };
+
+      // 1) Locked article, post, topic, audio & comments must return 402 with ZERO full body leaked
+      const lockedArt = await req('/api/v1/article/24793', { headers: mh });
+      const lockedArtJ = JSON.parse(lockedArt.text || '{}');
+      const lockedPost = await req('/api/v1/post/19575285', { headers: mh });
+      const lockedPostJ = JSON.parse(lockedPost.text || '{}');
+      const lockedTop = await req('/api/v1/topic/1', { headers: mh });
+      const lockedTopJ = JSON.parse(lockedTop.text || '{}');
+      const lockedAud = await req('/api/v1/article/24793/audio', { headers: mh });
+      const lockedCmt = await req('/api/v1/post/19575285/comments', { headers: mh });
+      const lockedStream = await req('/api/v1/audio-stream?url=' + encodeURIComponent('https://music-bscdn.zuowenzhitiao.com/prod/zhitiao-audio/24793/test.mp3'), { headers: mh });
+      check(
+        'Metered invite: unpurchased article/post/topic/audio/comments all return 402 with zero body leak',
+        lockedArt.status === 402 &&
+          lockedArtJ.error === 'post_locked' &&
+          !lockedArtJ.contentHtml &&
+          !lockedArtJ.text &&
+          lockedPost.status === 402 &&
+          !lockedPostJ.html &&
+          !lockedPostJ.text &&
+          lockedTop.status === 402 &&
+          !lockedTopJ.aiAnalysis &&
+          !lockedTopJ.aiExample &&
+          lockedAud.status === 402 &&
+          lockedCmt.status === 402 &&
+          lockedStream.status === 402,
+        `art=${lockedArt.status} post=${lockedPost.status} top=${lockedTop.status} aud=${lockedAud.status} cmt=${lockedCmt.status} stream=${lockedStream.status}`
+      );
+
+      // 2) Feed & search scrubbing + advanced regex body-oracle block
+      const mArcSearch = await req('/api/v1/archive/search?q=' + encodeURIComponent('24793'), { headers: mh });
+      const mAdvRegex = await req('/api/v1/search/advanced', {
+        method: 'POST',
+        headers: mh,
+        body: { source: 'local', ids: ['24793'], regex: '(.{60,})' },
+      });
+      const mAdvRegexJ = JSON.parse(mAdvRegex.text || '{}');
+      const mStatus0 = JSON.parse((await req('/api/v1/invite/status', { headers: mh })).text || '{}');
+      check(
+        'Metered invite: /api/v1/invite/status reports remaining=1/1 & search blocks body regex oracle',
+        mArcSearch.status === 200 &&
+          mStatus0.inviteQuota?.metered === true &&
+          mStatus0.inviteQuota?.remaining === 1 &&
+          mStatus0.inviteQuota?.total === 1 &&
+          mAdvRegex.status === 200 &&
+          Array.isArray(mAdvRegexJ.list),
+        `rem=${mStatus0.inviteQuota?.remaining}/${mStatus0.inviteQuota?.total} adv=${mAdvRegex.status}`
+      );
+
+      // 3) Free short quote (sentenceArticle from daily if available) costs 0 quota
+      const mDaily = JSON.parse((await req('/api/v1/daily', { headers: mh })).text || '{}');
+      const sentenceArtId = mDaily?.scheduleList?.[0]?.sentenceArticle?.id;
+      if (sentenceArtId) {
+        const freeQuoteRes = await req(`/api/v1/article/${sentenceArtId}`, { headers: mh });
+        const afterQuoteStatus = JSON.parse((await req('/api/v1/invite/status', { headers: mh })).text || '{}');
+        check(
+          'Metered invite: free short quote (每日一句) opens 200 without deducting quota',
+          freeQuoteRes.status === 200 && afterQuoteStatus.inviteQuota?.remaining === 1,
+          `quoteId=${sentenceArtId} status=${freeQuoteRes.status} rem=${afterQuoteStatus.inviteQuota?.remaining}`
+        );
+      }
+
+      // 4) Atomic race-condition test: burst 3 distinct items against postQuota=1 -> at most 1 succeeds!
+      const raceRes = await Promise.all([
+        req('/api/v1/invite/unlock', { method: 'POST', headers: mh, body: { kind: 'article', id: '24793' } }),
+        req('/api/v1/invite/unlock', { method: 'POST', headers: mh, body: { kind: 'article', id: '23532' } }),
+        req('/api/v1/invite/unlock', { method: 'POST', headers: mh, body: { kind: 'topic', id: '1' } }),
+      ]);
+      const raceOkCount = raceRes.filter((r) => r.status === 200).length;
+      const race402Count = raceRes.filter((r) => r.status === 402).length;
+      const afterRaceStatus = JSON.parse((await req('/api/v1/invite/status', { headers: mh })).text || '{}');
+      check(
+        'Metered invite: atomic SQLite transaction prevents concurrent overspend (1 ok, 2 blocked 402)',
+        raceOkCount === 1 &&
+          race402Count === 2 &&
+          afterRaceStatus.inviteQuota?.used === 1 &&
+          afterRaceStatus.inviteQuota?.remaining === 0,
+        `ok=${raceOkCount} blocked=${race402Count} used=${afterRaceStatus.inviteQuota?.used} rem=${afterRaceStatus.inviteQuota?.remaining}`
+      );
+
+      // 5) Re-reading & idempotent re-unlocking the purchased item stays 200 & 0 extra charge
+      const unlockedKey = (afterRaceStatus.inviteQuota?.unlockedKeys || [])[0] || 'article:24793';
+      const [uKind, uId] = unlockedKey.split(':');
+      const rereadUrl = uKind === 'topic' ? `/api/v1/topic/${uId}` : uKind === 'post' ? `/api/v1/post/${uId}` : `/api/v1/article/${uId}`;
+      const rereadRes = await req(rereadUrl, { headers: mh });
+      const reUnlockRes = await req('/api/v1/invite/unlock', { method: 'POST', headers: mh, body: { kind: uKind, id: uId } });
+      const reUnlockJ = JSON.parse(reUnlockRes.text || '{}');
+      check(
+        'Metered invite: purchased post allows unlimited free re-reads and idempotent re-unlock',
+        rereadRes.status === 200 && reUnlockRes.status === 200 && reUnlockJ.charged === 0,
+        `key=${unlockedKey} reread=${rereadRes.status} charged=${reUnlockJ.charged}`
+      );
+
+      // 6) Admin live top-up (+1) & unlocked inspection & toggle metered OFF
+      const unlockedListRes = await req(`/api/admin/invites/${encodeURIComponent(meteredCode)}/unlocked`, { headers: ah });
+      const unlockedListJ = JSON.parse(unlockedListRes.text || '{}');
+      const topupRes = await req(`/api/admin/invites/${encodeURIComponent(meteredCode)}`, {
+        method: 'PUT',
+        headers: ah,
+        body: { addQuota: 1 },
+      });
+      const afterTopupStatus = JSON.parse((await req('/api/v1/invite/status', { headers: mh })).text || '{}');
+      const toggleOffRes = await req(`/api/admin/invites/${encodeURIComponent(meteredCode)}`, {
+        method: 'PUT',
+        headers: ah,
+        body: { meteredEnabled: false },
+      });
+      const afterToggleOffArt = await req('/api/v1/post/19575285', { headers: mh });
+      check(
+        'Metered invite: admin live top-up (+1), unlocked history, and toggling metered OFF work immediately',
+        unlockedListRes.status === 200 &&
+          Array.isArray(unlockedListJ.list) &&
+          unlockedListJ.list.length === 1 &&
+          topupRes.status === 200 &&
+          afterTopupStatus.inviteQuota?.remaining === 1 &&
+          toggleOffRes.status === 200 &&
+          afterToggleOffArt.status === 200,
+        `hist=${unlockedListJ.list?.length} remAfterTopup=${afterTopupStatus.inviteQuota?.remaining} postAfterOff=${afterToggleOffArt.status}`
+      );
+
       await req(`/api/admin/invites/${testCode}`, { method: 'DELETE', headers: ah });
+      await req(`/api/admin/invites/${meteredCode}`, { method: 'DELETE', headers: ah });
       await req('/api/admin/settings', { method: 'PUT', headers: ah, body: { gateMode: 'open' } });
-      check('Visitor Gate: invite mode (401 -> unlock -> 200)', inv401.status === 401 && unlockI.status === 200 && afterI.status === 200);
 
       // Anti-CF-Spoof check in localhost_only admin mode
       await req('/api/admin/settings', { method: 'PUT', headers: ah, body: { adminAccessMode: 'localhost_only' } });

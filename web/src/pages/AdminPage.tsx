@@ -38,19 +38,35 @@ function fmtBytes(n?: number): string {
   return `${(v / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function fmtInviteExpiry(expiresAt?: number): { label: string; expired: boolean } {
-  const ts = Number(expiresAt || 0);
+function fmtDurationCompact(ms: number): string {
+  const totalMin = Math.max(1, Math.ceil(ms / 60000));
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return h >= 24
+    ? `${Math.floor(h / 24)}天${h % 24 > 0 ? `${h % 24}小时` : ''}`
+    : h > 0
+    ? `${h}小时${m > 0 ? `${m}分` : ''}`
+    : `${m}分钟`;
+}
+
+function fmtInviteExpiry(invOrTs?: any): { label: string; expired: boolean; pending?: boolean } {
+  const isObj = invOrTs && typeof invOrTs === 'object';
+  const ts = Number(isObj ? invOrTs.expires_at : invOrTs || 0);
+  const durMs = Number(isObj ? invOrTs.duration_ms : 0);
+  const actMode = Boolean(isObj && invOrTs.activate_on_first_use);
+  const actAt = Number(isObj ? invOrTs.activated_at : 0);
+  if (isObj && (invOrTs.pending_activation || (actMode && durMs > 0 && !actAt && !ts))) {
+    return { label: `待激活 · 首次进站后有效 ${fmtDurationCompact(durMs)}`, expired: false, pending: true };
+  }
   if (!ts || ts <= 0) return { label: '永久有效', expired: false };
   const diffMs = ts - Date.now();
   if (diffMs <= 0) return { label: '已过期', expired: true };
-  const totalMin = Math.ceil(diffMs / 60000);
-  const h = Math.floor(totalMin / 60);
-  const m = totalMin % 60;
   const d = new Date(ts);
   const pad = (x: number) => String(x).padStart(2, '0');
   const until = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  const remain = h >= 24 ? `${Math.floor(h / 24)}天${h % 24}小时` : h > 0 ? `${h}小时${m > 0 ? `${m}分` : ''}` : `${m}分钟`;
-  return { label: `剩余 ${remain}（至 ${until}）`, expired: false };
+  const remain = fmtDurationCompact(diffMs);
+  const prefix = actMode && actAt > 0 ? '已激活 · 剩余' : '剩余';
+  return { label: `${prefix} ${remain}（至 ${until}）`, expired: false };
 }
 
 type AdminTab = 'overview' | 'exposure' | 'gate' | 'account' | 'archive' | 'security' | 'logs';
@@ -107,8 +123,19 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
   const [invites, setInvites] = useState<any[]>([]);
   const [invCode, setInvCode] = useState('');
   const [invNote, setInvNote] = useState('');
-  const [invMax, setInvMax] = useState('5');
   const [invHours, setInvHours] = useState('24');
+  const [invActivateOnFirstUse, setInvActivateOnFirstUse] = useState(false);
+  const [invMetered, setInvMetered] = useState(false);
+  const [invPostQuota, setInvPostQuota] = useState('10');
+  const [editingInvCode, setEditingInvCode] = useState<string | null>(null);
+  const [editInvMetered, setEditInvMetered] = useState(false);
+  const [editInvQuota, setEditInvQuota] = useState('10');
+  const [editInvHours, setEditInvHours] = useState('');
+  const [editInvActivateOnFirstUse, setEditInvActivateOnFirstUse] = useState(false);
+  const [invEditBusy, setInvEditBusy] = useState(false);
+  const [expandedInvCode, setExpandedInvCode] = useState<string | null>(null);
+  const [expandedInvItems, setExpandedInvItems] = useState<any[]>([]);
+  const [expandedInvLoading, setExpandedInvLoading] = useState(false);
 
   // Account auth (Separated into Direct Account Profile vs SMS Login/Reset)
   const [probeRes, setProbeRes] = useState<any>(null);
@@ -711,10 +738,26 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
                 <div>
                   <h3 className="font-bold text-sm">朋友邀请码管理 ({invites.length})</h3>
                   <p className="text-[11px] text-[#76736B] mt-0.5">
-                    可精确控制每个邀请码的可用次数与有效小时数，到期或删除后已解锁会话立即失效。
+                    可针对每个邀请码单独设置有效时长、激活计时模式（首次进站开始计时），以及是否开启「浏览计费模式」与可购帖数上限（短金句免费，已购帖永久畅读）。
                   </p>
                 </div>
               </div>
+
+              {settings.gateMode !== 'invite' && (
+                <div className="rounded-xl bg-[#FAF5E8] border border-[#E5CE96] px-3.5 py-2.5 text-xs text-[#6B4E16] flex items-center justify-between gap-2 flex-wrap">
+                  <span className="flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4 text-[#B87D14] shrink-0" />
+                    <span>当前访客门禁未设为「多邀请码门禁」，需先切换至多邀请码门禁后，邀请码及浏览计费限制才会对访客生效。</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => saveSettings({ gateMode: 'invite' }, '已切换为多邀请码门禁')}
+                    className="px-3 py-1 rounded-full bg-[#C3241E] text-white text-[11px] font-medium cursor-pointer whitespace-nowrap"
+                  >
+                    立即切到多邀请码门禁
+                  </button>
+                </div>
+              )}
 
               <form
                 onSubmit={async (e) => {
@@ -723,8 +766,10 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
                     const r = await adminApi.createInvite({
                       code: invCode.trim() || undefined,
                       note: invNote.trim(),
-                      maxUses: Math.max(0, Number(invMax || 0)),
                       expiresInHours: Math.max(0, Number(invHours || 0)),
+                      activateOnFirstUse: Number(invHours || 0) > 0 ? invActivateOnFirstUse : false,
+                      meteredEnabled: invMetered,
+                      postQuota: invMetered ? Math.max(0, Math.floor(Number(invPostQuota || 0))) : 0,
                     });
                     setInvCode('');
                     setInvNote('');
@@ -759,41 +804,6 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
                       placeholder="如：给朋友临时查阅"
                       className="w-full px-3 py-2 rounded-xl bg-white border border-[#E5E1D6] focus:outline-none focus:border-[#C3241E]"
                     />
-                  </div>
-
-                  <div>
-                    <label className="block font-medium text-[#4A4842] mb-1">
-                      可用次数上限 <span className="text-[#9A968C] font-normal">（0 = 不限）</span>
-                    </label>
-                    <div className="relative">
-                      <input
-                        value={invMax}
-                        onChange={(e) => setInvMax(e.target.value)}
-                        type="number"
-                        min={0}
-                        className="w-full px-3 py-2 pr-8 rounded-xl bg-white border border-[#E5E1D6] font-mono focus:outline-none focus:border-[#C3241E]"
-                      />
-                      <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-[#8C887E]">次</span>
-                    </div>
-                    <div className="flex items-center gap-1 flex-wrap mt-1.5">
-                      {[
-                        ['1', '1次'],
-                        ['5', '5次'],
-                        ['20', '20次'],
-                        ['0', '不限'],
-                      ].map(([v, lbl]) => (
-                        <button
-                          key={v}
-                          type="button"
-                          onClick={() => setInvMax(v)}
-                          className={`px-1.5 py-0.5 rounded border text-[10px] cursor-pointer ${
-                            invMax === v ? 'bg-[#FCEAEA] border-[#C3241E]/40 text-[#C3241E] font-medium' : 'bg-white border-[#E5E1D6] text-[#6E6B64]'
-                          }`}
-                        >
-                          {lbl}
-                        </button>
-                      ))}
-                    </div>
                   </div>
 
                   <div>
@@ -833,12 +843,113 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
                       ))}
                     </div>
                   </div>
+
+                  <div>
+                    <label className="block font-medium text-[#4A4842] mb-1">
+                      时长计时模式
+                    </label>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        disabled={Number(invHours || 0) <= 0}
+                        onClick={() => setInvActivateOnFirstUse(false)}
+                        className={`px-2 py-2 rounded-xl border text-[11px] font-medium cursor-pointer disabled:opacity-40 transition ${
+                          !invActivateOnFirstUse && Number(invHours || 0) > 0
+                            ? 'bg-[#FCEAEA] border-[#C3241E] text-[#C3241E]'
+                            : 'bg-white border-[#E5E1D6] text-[#6E6B64]'
+                        }`}
+                      >
+                        立即计时
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Number(invHours || 0) <= 0}
+                        onClick={() => setInvActivateOnFirstUse(true)}
+                        className={`px-2 py-2 rounded-xl border text-[11px] font-medium cursor-pointer disabled:opacity-40 transition ${
+                          invActivateOnFirstUse && Number(invHours || 0) > 0
+                            ? 'bg-[#FCEAEA] border-[#C3241E] text-[#C3241E]'
+                            : 'bg-white border-[#E5E1D6] text-[#6E6B64]'
+                        }`}
+                      >
+                        激活模式
+                      </button>
+                    </div>
+                    <p className="text-[10px] text-[#8C887E] mt-1.5 leading-snug">
+                      {Number(invHours || 0) <= 0
+                        ? '当前为永久有效，无需倒计时'
+                        : invActivateOnFirstUse
+                        ? '生成后处于「待激活」不走表；访客初次进站即开始计时（不依赖买帖）'
+                        : '自生成之时起立即开始倒计时'}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Per-Invite Metered Browsing Controls */}
+                <div className="rounded-xl bg-white border border-[#EBE8E0] p-3.5 space-y-3 text-xs">
+                  <div className="flex items-center justify-between gap-3 flex-wrap">
+                    <div className="min-w-0">
+                      <p className="font-semibold text-[#1F1E1B]">开启浏览计费模式（仅针对该邀请码）</p>
+                      <p className="text-[11px] text-[#8C887E] mt-0.5">
+                        关闭时与现在一致不限篇数随便用；开启后除短金句外，每解锁一篇热点/范文/真题/练笔消耗 1 额，购买后该帖永久畅读。
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setInvMetered((v) => !v)}
+                      className={`shrink-0 px-3.5 py-1.5 rounded-full text-xs font-medium cursor-pointer transition ${
+                        invMetered ? 'bg-[#C3241E] text-white' : 'bg-[#F2F0EA] text-[#5E5B54]'
+                      }`}
+                    >
+                      {invMetered ? '已开启计费' : '已关闭（不限）'}
+                    </button>
+                  </div>
+
+                  {invMetered && (
+                    <div className="pt-2.5 border-t border-[#F2F0EA] flex items-center justify-between gap-3 flex-wrap">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <label className="font-medium text-[#4A4842]">浏览帖数上限：</label>
+                        <div className="relative w-28">
+                          <input
+                            value={invPostQuota}
+                            onChange={(e) => setInvPostQuota(e.target.value)}
+                            type="number"
+                            min={0}
+                            max={1000000}
+                            className="w-full px-3 py-1.5 pr-8 rounded-xl bg-[#FAF9F6] border border-[#E5E1D6] font-mono focus:outline-none focus:border-[#C3241E]"
+                          />
+                          <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-[#8C887E]">篇</span>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {['5', '10', '20', '50', '100'].map((qVal) => (
+                          <button
+                            key={qVal}
+                            type="button"
+                            onClick={() => setInvPostQuota(qVal)}
+                            className={`px-2 py-0.5 rounded border text-[11px] cursor-pointer ${
+                              invPostQuota === qVal
+                                ? 'bg-[#FCEAEA] border-[#C3241E]/40 text-[#C3241E] font-medium'
+                                : 'bg-[#FAF9F6] border-[#E5E1D6] text-[#6E6B64]'
+                            }`}
+                          >
+                            {qVal}篇
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex items-center justify-between flex-wrap gap-2 pt-1">
                   <span className="text-[11px] text-[#8C887E]">
-                    当前规则：{Number(invMax || 0) > 0 ? `最多验证 ${invMax} 次` : '不限验证次数'} ·{' '}
-                    {Number(invHours || 0) > 0 ? `自生成起 ${invHours} 小时内有效` : '永久有效'}
+                    当前规则：
+                    {Number(invHours || 0) > 0
+                      ? invActivateOnFirstUse
+                        ? `激活模式（首次进站后 ${invHours} 小时内有效）`
+                        : `自生成起 ${invHours} 小时内有效`
+                      : '永久有效'}{' '}
+                    ·{' '}
+                    {invMetered ? `浏览计费限购 ${Math.max(0, Math.floor(Number(invPostQuota || 0)))} 篇（短金句免费）` : '不限浏览篇数'}
                   </span>
                   <button type="submit" className="px-4 py-2 rounded-xl bg-[#1F1E1B] hover:bg-black text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer">
                     <Plus className="w-3.5 h-3.5" /> 生成邀请码
@@ -851,41 +962,283 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
                   <p className="py-4 text-center text-xs text-[#9A968C]">暂无邀请码，填写上方参数或调用本机 API 即可生成</p>
                 )}
                 {invites.map((inv) => {
-                  const exp = fmtInviteExpiry(inv.expires_at);
-                  const exhausted = inv.max_uses > 0 && inv.used_count >= inv.max_uses;
+                  const exp = fmtInviteExpiry(inv);
+                  const meteredOn = Boolean(inv.metered_enabled);
+                  const postQuota = Number(inv.post_quota || 0);
+                  const unlockedCnt = Number(inv.unlocked_count || 0);
+                  const remainingQuota = meteredOn ? Math.max(0, postQuota - unlockedCnt) : null;
+                  const isEditing = editingInvCode === inv.code;
+                  const isExpanded = expandedInvCode === inv.code;
                   return (
-                    <div key={inv.code} className="py-2.5 flex items-center justify-between gap-2 text-xs flex-wrap">
-                      <div className="flex items-center gap-2 flex-wrap min-w-0">
-                        <span className="font-mono font-bold text-[#C3241E]">{inv.code}</span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            navigator.clipboard?.writeText(inv.code).then(() => flash(`已复制邀请码 ${inv.code}`)).catch(() => {});
-                          }}
-                          className="p-1 rounded-md hover:bg-[#F2F0EA] text-[#8C887E] hover:text-[#1F1E1B] cursor-pointer"
-                          title="复制邀请码"
-                        >
-                          <Copy className="w-3.5 h-3.5" />
-                        </button>
-                        <span className="text-[#5E5B54]">{inv.note || '无备注'}</span>
-                        <span className={`px-2 py-0.5 rounded-full text-[10px] ${exhausted ? 'bg-rose-50 text-rose-700' : 'bg-[#F5F3EE] text-[#6E6B64]'}`}>
-                          已用 {inv.used_count} / {inv.max_uses > 0 ? `${inv.max_uses} 次` : '不限'}
-                        </span>
-                        <span className={`px-2 py-0.5 rounded-full text-[10px] ${exp.expired ? 'bg-rose-50 text-rose-700' : 'bg-emerald-50 text-emerald-700'}`}>
-                          {exp.label}
-                        </span>
+                    <div key={inv.code} className="py-3 space-y-2.5 text-xs">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-2 flex-wrap min-w-0">
+                          <span className="font-mono font-bold text-[#C3241E]">{inv.code}</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(inv.code).then(() => flash(`已复制邀请码 ${inv.code}`)).catch(() => {});
+                            }}
+                            className="p-1 rounded-md hover:bg-[#F2F0EA] text-[#8C887E] hover:text-[#1F1E1B] cursor-pointer"
+                            title="复制邀请码"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                          </button>
+                          <span className="text-[#5E5B54]">{inv.note || '无备注'}</span>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] ${
+                              exp.expired
+                                ? 'bg-rose-50 text-rose-700'
+                                : exp.pending
+                                ? 'bg-sky-50 text-sky-700 border border-sky-200/70 font-medium'
+                                : 'bg-emerald-50 text-emerald-700'
+                            }`}
+                          >
+                            {exp.label}
+                          </span>
+                          {meteredOn ? (
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
+                                remainingQuota === 0
+                                  ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                                  : 'bg-[#FCEAEA] text-[#C3241E] border border-[#F3D1D0]'
+                              }`}
+                            >
+                              计费：余 {remainingQuota} / {postQuota} 篇（已购 {unlockedCnt}）
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] bg-emerald-50 text-emerald-700">
+                              不限篇数畅读
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isEditing) {
+                                setEditingInvCode(null);
+                              } else {
+                                setEditingInvCode(inv.code);
+                                setEditInvMetered(meteredOn);
+                                setEditInvQuota(String(postQuota || 10));
+                                setEditInvHours(inv.duration_ms > 0 ? String(Number((inv.duration_ms / 3600000).toFixed(2))) : '');
+                                setEditInvActivateOnFirstUse(Boolean(inv.activate_on_first_use));
+                              }
+                            }}
+                            className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer transition ${
+                              isEditing
+                                ? 'bg-[#1F1E1B] text-white border-[#1F1E1B]'
+                                : 'bg-[#FAF9F6] hover:bg-[#F2F0EA] text-[#4A4842] border-[#E5E1D6]'
+                            }`}
+                          >
+                            {isEditing ? '收起设置' : '计费/额度'}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (isExpanded) {
+                                setExpandedInvCode(null);
+                                return;
+                              }
+                              setExpandedInvCode(inv.code);
+                              setExpandedInvLoading(true);
+                              setExpandedInvItems([]);
+                              try {
+                                const r = await adminApi.getInviteUnlocked(inv.code);
+                                setExpandedInvItems(r.list || []);
+                              } catch {
+                                setExpandedInvItems([]);
+                              } finally {
+                                setExpandedInvLoading(false);
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-[#FAF9F6] hover:bg-[#F2F0EA] border border-[#E5E1D6] text-[11px] text-[#4A4842] cursor-pointer"
+                          >
+                            已购明细 ({unlockedCnt})
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await adminApi.deleteInvite(inv.code);
+                              if (editingInvCode === inv.code) setEditingInvCode(null);
+                              if (expandedInvCode === inv.code) setExpandedInvCode(null);
+                              setInvites((await adminApi.listInvites()).list || []);
+                              flash(`已删除邀请码 ${inv.code}`);
+                            }}
+                            className="p-1.5 text-[#9A968C] hover:text-[#C3241E] cursor-pointer shrink-0"
+                            title="删除邀请码"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
                       </div>
-                      <button
-                        onClick={async () => {
-                          await adminApi.deleteInvite(inv.code);
-                          setInvites((await adminApi.listInvites()).list || []);
-                          flash(`已删除邀请码 ${inv.code}`);
-                        }}
-                        className="p-1.5 text-[#9A968C] hover:text-[#C3241E] cursor-pointer shrink-0"
-                        title="删除邀请码"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+
+                      {/* Inline Metered Toggle & Quota Top-Up Panel */}
+                      {isEditing && (
+                        <div className="rounded-xl bg-[#FAF9F6] border border-[#EBE8E0] p-3.5 space-y-3">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span className="font-medium text-[#1F1E1B]">该邀请码浏览计费开关</span>
+                            <button
+                              type="button"
+                              onClick={() => setEditInvMetered((v) => !v)}
+                              className={`px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer transition ${
+                                editInvMetered ? 'bg-[#C3241E] text-white' : 'bg-[#E5E1D6] text-[#4A4842]'
+                              }`}
+                            >
+                              {editInvMetered ? '已开启计费' : '已关闭（不限）'}
+                            </button>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 flex-wrap pt-2 border-t border-[#EBE8E0]">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <label className="text-[#5E5B54]">重置有效时长（小时，留空不变，0=永久）：</label>
+                              <input
+                                type="number"
+                                min={0}
+                                step="any"
+                                value={editInvHours}
+                                onChange={(e) => setEditInvHours(e.target.value)}
+                                placeholder="留空不改"
+                                className="w-24 px-2.5 py-1 rounded-lg bg-white border border-[#E5E1D6] font-mono text-xs"
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setEditInvActivateOnFirstUse((v) => !v)}
+                              className={`px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer transition ${
+                                editInvActivateOnFirstUse ? 'bg-sky-600 text-white' : 'bg-[#E5E1D6] text-[#4A4842]'
+                              }`}
+                            >
+                              {editInvActivateOnFirstUse ? '激活模式（初次进站计时）' : '立即计时'}
+                            </button>
+                          </div>
+
+                          {editInvMetered && (
+                            <div className="flex items-center justify-between gap-2 flex-wrap pt-2 border-t border-[#EBE8E0]">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <label className="text-[#5E5B54]">总可购帖数上限：</label>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={1000000}
+                                  value={editInvQuota}
+                                  onChange={(e) => setEditInvQuota(e.target.value)}
+                                  className="w-24 px-2.5 py-1 rounded-lg bg-white border border-[#E5E1D6] font-mono text-xs"
+                                />
+                                <span className="text-[11px] text-[#8C887E]">（已购 {unlockedCnt} 篇）</span>
+                              </div>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                {[5, 10, 20].map((delta) => (
+                                  <button
+                                    key={delta}
+                                    type="button"
+                                    disabled={invEditBusy}
+                                    onClick={async () => {
+                                      setInvEditBusy(true);
+                                      try {
+                                        const r = await adminApi.updateInvite(inv.code, {
+                                          meteredEnabled: true,
+                                          addQuota: delta,
+                                        });
+                                        setInvites((await adminApi.listInvites()).list || []);
+                                        setEditInvMetered(true);
+                                        setEditInvQuota(String(r.invite?.post_quota ?? Number(editInvQuota || 0) + delta));
+                                        flash(`已为 ${inv.code} 追加 +${delta} 篇额度`);
+                                      } finally {
+                                        setInvEditBusy(false);
+                                      }
+                                    }}
+                                    className="px-2 py-1 rounded-lg bg-[#FCEAEA] hover:bg-[#C3241E] text-[#C3241E] hover:text-white text-[11px] font-medium cursor-pointer transition"
+                                  >
+                                    +{delta}篇
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="flex items-center justify-end gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => setEditingInvCode(null)}
+                              className="px-3 py-1.5 rounded-lg bg-white border border-[#E5E1D6] text-[#6E6B64] cursor-pointer"
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              disabled={invEditBusy}
+                              onClick={async () => {
+                                setInvEditBusy(true);
+                                try {
+                                  const patch: any = {
+                                    meteredEnabled: editInvMetered,
+                                    activateOnFirstUse: editInvActivateOnFirstUse,
+                                    ...(editInvMetered ? { postQuota: Math.max(0, Math.floor(Number(editInvQuota || 0))) } : {}),
+                                  };
+                                  if (editInvHours.trim() !== '') {
+                                    patch.hours = Math.max(0, Number(editInvHours));
+                                  }
+                                  await adminApi.updateInvite(inv.code, patch);
+                                  setInvites((await adminApi.listInvites()).list || []);
+                                  setEditingInvCode(null);
+                                  flash(`邀请码 ${inv.code} 规则已保存`);
+                                } catch (e: any) {
+                                  flash('保存失败：' + (e?.message || '请重试'));
+                                } finally {
+                                  setInvEditBusy(false);
+                                }
+                              }}
+                              className="px-3.5 py-1.5 rounded-lg bg-[#1F1E1B] hover:bg-black text-white font-medium cursor-pointer disabled:opacity-50"
+                            >
+                              {invEditBusy ? '保存中...' : '保存变更'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Expandable Unlocked Posts List */}
+                      {isExpanded && (
+                        <div className="rounded-xl bg-[#FAF9F6] border border-[#EBE8E0] p-3 space-y-2">
+                          <div className="flex items-center justify-between text-[11px] text-[#5E5B54]">
+                            <span className="font-semibold">已购买解锁记录（共 {expandedInvItems.length} 篇）</span>
+                            <button
+                              type="button"
+                              onClick={() => setExpandedInvCode(null)}
+                              className="text-[#8C887E] hover:text-[#1F1E1B] cursor-pointer"
+                            >
+                              收起
+                            </button>
+                          </div>
+                          {expandedInvLoading ? (
+                            <p className="text-[11px] text-[#8C887E] flex items-center gap-1.5 py-2">
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#C3241E]" /> 正在加载明细...
+                            </p>
+                          ) : expandedInvItems.length === 0 ? (
+                            <p className="text-[11px] text-[#9A968C] py-1">该邀请码暂未购买解锁过帖子</p>
+                          ) : (
+                            <div className="max-h-48 overflow-y-auto divide-y divide-[#EBE8E0]">
+                              {expandedInvItems.map((it) => (
+                                <div key={it.doc_key} className="py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span className="px-1.5 py-0.5 rounded bg-white border border-[#E5E1D6] font-mono text-[10px] text-[#6E6B64] shrink-0">
+                                      {it.kind}:{it.item_id}
+                                    </span>
+                                    <span className="truncate text-[#1F1E1B]">{it.title || it.doc_key}</span>
+                                  </div>
+                                  <span className="text-[10px] text-[#9A968C] shrink-0 whitespace-nowrap">
+                                    {it.unlocked_at ? new Date(it.unlocked_at).toLocaleString() : ''}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -897,14 +1250,14 @@ export const AdminPage: React.FC<{ adminBase: string }> = ({ adminBase }) => {
                 </summary>
                 <div className="mt-2.5 space-y-2 text-[11px] text-[#5E5B54]">
                   <p>
-                    接口：<code className="px-1.5 py-0.5 rounded bg-white border border-[#E5E1D6] font-mono">POST http://127.0.0.1:8787/api/local/invites</code>（同时支持 <code className="font-mono">GET</code> 列表与 <code className="font-mono">DELETE /api/local/invites/:code</code>）
+                    接口：<code className="px-1.5 py-0.5 rounded bg-white border border-[#E5E1D6] font-mono">POST http://127.0.0.1:8787/api/local/invites</code>（同时支持 <code className="font-mono">GET</code> 列表、<code className="font-mono">GET /api/local/invites/:code</code> 单码状态与已购明细、<code className="font-mono">PUT/PATCH /api/local/invites/:code</code> 修改计费/加额与 <code className="font-mono">DELETE /api/local/invites/:code</code>）
                   </p>
-                  <p>参数（JSON Body 或 URL Query 均可）：<code className="font-mono">hours</code>（有效小时数，0 为永久）、<code className="font-mono">maxUses</code>（次数上限，0 为不限）、<code className="font-mono">note</code>（备注）、<code className="font-mono">code</code>（自定义码，选填）、<code className="font-mono">enableGate</code>（设为 true 可同时切到邀请码门禁）。</p>
-                  <pre className="p-2.5 rounded-lg bg-[#1A1A1E] text-[#E5E3DC] overflow-x-auto font-mono text-[11px] leading-relaxed">{`# PowerShell 一行生成 6 小时 / 3 次有效的朋友邀请码
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8787/api/local/invites" -ContentType "application/json" -Body '{"hours":6,"maxUses":3,"note":"给朋友"}'
+                  <p>参数（JSON Body 或 URL Query 均可）：<code className="font-mono">hours</code> / <code className="font-mono">days</code>（有效时长，0 为永久）、<code className="font-mono">activateOnFirstUse</code>（激活模式，true 时首次进站开始计时，默认 false）、<code className="font-mono">metered</code> / <code className="font-mono">meteredEnabled</code> / <code className="font-mono">billing</code>（是否开启浏览计费）、<code className="font-mono">postQuota</code> / <code className="font-mono">quota</code>（可购帖数上限）、<code className="font-mono">addQuota</code>（更新时原子追加额度）、<code className="font-mono">enabled</code>（启停开关）、<code className="font-mono">note</code>（备注）、<code className="font-mono">code</code>（自定义码，选填）、<code className="font-mono">enableGate</code>（设为 true 可同时切到邀请码门禁）。</p>
+                  <pre className="p-2.5 rounded-lg bg-[#1A1A1E] text-[#E5E3DC] overflow-x-auto font-mono text-[11px] leading-relaxed">{`# PowerShell 生成激活模式（首次进站后 7 天有效）且限购 10 篇的朋友邀请码
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8787/api/local/invites" -ContentType "application/json" -Body '{"days":7,"activateOnFirstUse":true,"metered":true,"postQuota":10,"note":"给朋友"}'
 
-# curl Query 方式
-curl -X POST "http://127.0.0.1:8787/api/local/invites?hours=12&maxUses=2&note=friend"`}</pre>
+# 为已有邀请码追加 +5 篇浏览额度
+Invoke-RestMethod -Method Patch -Uri "http://127.0.0.1:8787/api/local/invites/YOUR_CODE" -ContentType "application/json" -Body '{"addQuota":5}'`}</pre>
                 </div>
               </details>
             </div>

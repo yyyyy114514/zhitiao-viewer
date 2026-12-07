@@ -13,10 +13,12 @@ interface Props {
   grade: string;
   activeTarget: ReaderTarget | null;
   isInBasket: (kind: ReaderTarget['kind'], id: string) => boolean;
-  onToggleBasket: (item: { kind: ReaderTarget['kind']; id: string; title: string; subtitle?: string; coverPic?: string }) => void;
+  onToggleBasket: (item: { kind: ReaderTarget['kind']; id: string; title: string; subtitle?: string; coverPic?: string; isQuote?: boolean }) => void;
   onOpenTarget: (t: ReaderTarget) => void;
   onJumpSearch: (word?: string) => void;
   onJumpTab: (tab: 'home-fanwen' | 'library-plans' | 'library-collections', collectionId?: string) => void;
+  metered?: boolean;
+  unlockedKeys?: Set<string>;
 }
 
 const CHANNELS = [
@@ -58,6 +60,8 @@ export const DiscoverPage: React.FC<Props> = ({
   onOpenTarget,
   onJumpSearch,
   onJumpTab,
+  metered = false,
+  unlockedKeys,
 }) => {
   const normGrade = normalizeGrade(grade);
   const [channelIdx, setChannelIdx] = useState(0);
@@ -274,7 +278,22 @@ export const DiscoverPage: React.FC<Props> = ({
               coverPic: art.coverPic,
               forceQuote: !art.coverPic && curChannel.code === 'quote' && !rawTitle.includes('｜'),
             });
-            const isQuoteOnly = !art.coverPic && parsedTitle.isQuote;
+            const naturalQuote = parseZhitiaoTitle(rawTitle, {
+              coverPic: art.coverPic,
+              wordCount: Number(art.wordCount || 0) || undefined,
+            });
+            // Free-quote permission: trust server _freeQuote when present; never forceQuote long non-pipe articles into free access
+            const isFreeQuote =
+              art._freeQuote !== undefined
+                ? Boolean(art._freeQuote)
+                : Boolean(
+                    !art.coverPic &&
+                      !rawTitle.includes('｜') &&
+                      naturalQuote.isQuote &&
+                      (!art.wordCount || Number(art.wordCount) <= 700)
+                  );
+            const isQuoteOnly = Boolean(art._freeQuote || (!art.coverPic && parsedTitle.isQuote));
+            const isUnlocked = Boolean(metered && !isFreeQuote && (art._unlocked || unlockedKeys?.has(`article:${art.id}`)));
             const palette = COVER_PALETTES[hashIdx(art.id)];
 
             if (isQuoteOnly) {
@@ -292,6 +311,7 @@ export const DiscoverPage: React.FC<Props> = ({
                       title: parsedTitle.inlineText,
                       subtitle: art.subtitle,
                       coverPic: art.coverPic,
+                      isQuote: isFreeQuote,
                     })
                   }
                   className={`bg-white rounded-2xl overflow-hidden border flex flex-col cursor-pointer group transition ${
@@ -334,6 +354,7 @@ export const DiscoverPage: React.FC<Props> = ({
                           title: parsedTitle.inlineText,
                           subtitle: art.subtitle,
                           coverPic: art.coverPic,
+                          isQuote: isFreeQuote,
                         });
                       }}
                       className={`p-1 rounded-full cursor-pointer shrink-0 ${
@@ -372,11 +393,18 @@ export const DiscoverPage: React.FC<Props> = ({
                     {art.payTag === 1 && (
                       <span className="absolute top-2 right-2 px-1.5 py-0.5 rounded bg-black/55 text-[#F4D996] text-[10px] font-bold whitespace-nowrap">VIP</span>
                     )}
+                    {isUnlocked && (
+                      <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded-full bg-emerald-600/90 text-white text-[10px] font-medium whitespace-nowrap">
+                        已解锁
+                      </span>
+                    )}
                   </div>
                 ) : (
                   <div className={`aspect-[4/3] bg-gradient-to-br ${palette.bg} p-3.5 flex flex-col justify-between relative overflow-hidden text-white`}>
-                    <div className="flex items-center justify-between">
-                      <span className="text-[10px] font-mono tracking-widest uppercase opacity-75">ZTFW</span>
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-[10px] font-mono tracking-widest uppercase opacity-75">
+                        {isUnlocked ? '已解锁' : 'ZTFW'}
+                      </span>
                       <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/15 backdrop-blur-xs whitespace-nowrap">
                         {asText(art.primaryHomeContentCategory || art.categoryName || curChannel.label)}
                       </span>

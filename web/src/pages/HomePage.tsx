@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search,
   Plus,
@@ -32,12 +32,15 @@ interface Props {
   grade: string;
   activeTarget: ReaderTarget | null;
   isInBasket: (kind: ReaderTarget['kind'], id: string) => boolean;
-  onToggleBasket: (item: { kind: ReaderTarget['kind']; id: string; title: string; subtitle?: string; coverPic?: string }) => void;
+  onToggleBasket: (item: { kind: ReaderTarget['kind']; id: string; title: string; subtitle?: string; coverPic?: string; isQuote?: boolean }) => void;
+  onBatchAddBasket?: (items: Array<{ kind: ReaderTarget['kind']; id: string; title: string; subtitle?: string; coverPic?: string; isQuote?: boolean }>, label?: string) => void;
   onOpenTarget: (t: ReaderTarget) => void;
   onJumpSearch: (word?: string) => void;
   onJumpMonthly: (monthlyId: string) => void;
   initialSubTab?: 'daily' | 'fanwen';
   onFeedHealthChange?: (health: { loadedLiveInfo: boolean; unconfiguredOrFailed: boolean }) => void;
+  metered?: boolean;
+  unlockedKeys?: Set<string>;
 }
 
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
@@ -78,29 +81,44 @@ export const HomePage: React.FC<Props> = ({
   activeTarget,
   isInBasket,
   onToggleBasket,
+  onBatchAddBasket,
   onOpenTarget,
   onJumpSearch,
   onJumpMonthly,
   initialSubTab = 'daily',
   onFeedHealthChange,
+  metered = false,
+  unlockedKeys,
 }) => {
   const [subTab, setSubTab] = useState<'daily' | 'fanwen'>(
     initialSubTab === 'fanwen' && exposure.fanwen ? 'fanwen' : exposure.home_daily ? 'daily' : 'fanwen'
   );
   const normGrade = normalizeGrade(grade);
-  const todayStr = useMemo(() => toChinaDateString(Date.now()), []);
+  const [todayStr, setTodayStr] = useState(() => toChinaDateString(Date.now()));
   const todayYm = todayStr.slice(0, 7);
 
-  // Zero-RTT hydration from SSR-inlined window.__ZT_HOME_INIT__ when available
+  // Zero-RTT hydration from SSR-inlined window.__ZT_HOME_INIT__ when available and not cross-day stale
   const ssrHome = typeof window !== 'undefined' ? (window as any).__ZT_HOME_INIT__ : null;
+  const validSsrHome = useMemo(() => {
+    if (!ssrHome?.daily) return null;
+    const list = Array.isArray(ssrHome.daily.scheduleList) ? ssrHome.daily.scheduleList : [];
+    const latestDs = list.reduce((mx: string, d: any) => {
+      const ds = toChinaDateString(d?.scheduleDate);
+      return ds > mx ? ds : mx;
+    }, '');
+    if (latestDs && latestDs < todayStr) return null;
+    return ssrHome;
+  }, [ssrHome, todayStr]);
 
   // Daily state + seamless infinite continuation stream
-  const [dailyData, setDailyData] = useState<any>(() => ssrHome?.daily || null);
+  const [dailyData, setDailyData] = useState<any>(() => validSsrHome?.daily || null);
   const [dayIdx, setDayIdx] = useState(0);
-  const [dailyHot, setDailyHot] = useState<any[]>(() => ssrHome?.hot?.list || []);
-  const [dailyExtracts, setDailyExtracts] = useState<any[]>(() => (Array.isArray(ssrHome?.extracts) ? ssrHome.extracts : []));
+  const [dailyHot, setDailyHot] = useState<any[]>(() => validSsrHome?.hot?.list || []);
+  const [dailyExtracts, setDailyExtracts] = useState<any[]>(() => (Array.isArray(validSsrHome?.extracts) ? validSsrHome.extracts : []));
   const [dailyLoading, setDailyLoading] = useState(false);
   const [dailyErr, setDailyErr] = useState('');
+  const [todayPendingTip, setTodayPendingTip] = useState('');
+  const lastCrossDayFetchTsRef = useRef(0);
   const [streamItems, setStreamItems] = useState<any[]>([]);
   const [streamPage, setStreamPage] = useState(1);
   const [streamHasMore, setStreamHasMore] = useState(true);
@@ -126,23 +144,79 @@ export const HomePage: React.FC<Props> = ({
   const [fwKeyword, setFwKeyword] = useState('');
   const [monthlyBooks, setMonthlyBooks] = useState<any[]>([]);
 
+  // Keep todayStr fresh across midnight or overnight open tabs
   useEffect(() => {
-    if (subTab !== 'daily' || !exposure.home_daily || dailyData) return;
+    const syncToday = () => {
+      const nowDs = toChinaDateString(Date.now());
+      setTodayStr((prev) => (prev === nowDs ? prev : nowDs));
+    };
+    const timer = window.setInterval(syncToday, 30_000);
+    const onVis = () => {
+      if (document.visibilityState === 'visible') syncToday();
+    };
+    window.addEventListener('focus', syncToday);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', syncToday);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!calendarOpen && calMonth < todayYm) {
+      setCalMonth(todayYm);
+    }
+  }, [todayYm, calendarOpen, calMonth]);
+
+  const latestLoadedDayStr = useMemo(() => {
+    const list = dailyData?.scheduleList;
+    if (!Array.isArray(list) || !list.length) return '';
+    return list.reduce((mx: string, d: any) => {
+      const ds = toChinaDateString(d?.scheduleDate);
+      return ds > mx ? ds : mx;
+    }, '');
+  }, [dailyData]);
+
+  useEffect(() => {
+    if (subTab !== 'daily' || !exposure.home_daily) return;
+    const isCrossDayStale = Boolean(
+      dailyData && !dailyData._localFallback && latestLoadedDayStr && latestLoadedDayStr < todayStr
+    );
+    if (dailyData && !isCrossDayStale) return;
+    if (isCrossDayStale && Date.now() - lastCrossDayFetchTsRef.current < 45_000) return;
+    if (isCrossDayStale) lastCrossDayFetchTsRef.current = Date.now();
+    let alive = true;
     setDailyLoading(true);
     setDailyErr('');
     api
-      .homeInit()
+      .homeInit(Boolean(dailyData))
       .then((res) => {
-        if (res?.daily) setDailyData(res.daily);
-        else setDailyErr('日推数据暂未缓存，可前往搜索或文库阅读本地归档');
+        if (!alive) return;
+        if (res?.daily) {
+          setDailyData(res.daily);
+          const hasToday = (res.daily.scheduleList || []).some(
+            (d: any) => toChinaDateString(d?.scheduleDate) === todayStr
+          );
+          if (hasToday) setTodayPendingTip('');
+          if (isCrossDayStale && !customDate) setDayIdx(0);
+        } else if (!dailyData) {
+          setDailyErr('日推数据暂未缓存，可前往搜索或文库阅读本地归档');
+        }
         if (res?.hot?.list) setDailyHot(res.hot.list);
         if (Array.isArray(res?.extracts)) setDailyExtracts(res.extracts);
       })
       .catch(() => {
-        setDailyErr('日推数据暂未缓存，可前往搜索或文库阅读本地归档');
+        if (!alive) return;
+        if (!dailyData) setDailyErr('日推数据暂未缓存，可前往搜索或文库阅读本地归档');
       })
-      .finally(() => setDailyLoading(false));
-  }, [subTab, exposure.home_daily, dailyData]);
+      .finally(() => {
+        if (alive) setDailyLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [subTab, exposure.home_daily, dailyData, latestLoadedDayStr, todayStr, customDate]);
 
   // Report whether real live upstream data loaded (gates onboarding tour vs account-setup prompt)
   useEffect(() => {
@@ -261,12 +335,46 @@ export const HomePage: React.FC<Props> = ({
   const selectCalendarDate = async (dateStr: string) => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr) || dateStr > todayStr) return;
     setCalendarOpen(false);
+    setTodayPendingTip('');
     const matchIdx = scheduleList.findIndex((d) => toChinaDateString(d?.scheduleDate) === dateStr);
     if (matchIdx >= 0) {
       setCustomDate(null);
       setCustomDayData(null);
       setCustomDayErr('');
       setDayIdx(matchIdx);
+      return;
+    }
+    if (dateStr === todayStr) {
+      setCustomDate(null);
+      setCustomDayData(null);
+      setCustomDayErr('');
+      setDailyLoading(true);
+      try {
+        lastCrossDayFetchTsRef.current = Date.now();
+        const fresh = await api.homeInit(true);
+        if (fresh?.daily) setDailyData(fresh.daily);
+        if (fresh?.hot?.list) setDailyHot(fresh.hot.list);
+        if (Array.isArray(fresh?.extracts)) setDailyExtracts(fresh.extracts);
+        const freshList: any[] = fresh?.daily?.scheduleList || [];
+        const freshIdx = freshList.findIndex((d) => toChinaDateString(d?.scheduleDate) === dateStr);
+        if (freshIdx >= 0) {
+          setDayIdx(freshIdx);
+          return;
+        }
+        const byDate = await api.dailyByDate(dateStr).catch(() => null);
+        if (byDate && (byDate.themeArticle || (Array.isArray(byDate.hotArticleList) && byDate.hotArticleList.length > 0))) {
+          setCustomDate(dateStr);
+          setCustomDayData(byDate);
+          return;
+        }
+        setDayIdx(0);
+        setTodayPendingTip(`今日（${dateStr}）官方新一期暂未发布，当前展示最新一期`);
+      } catch {
+        setDayIdx(0);
+        setTodayPendingTip(`今日（${dateStr}）最新一期拉取失败，请稍后重试`);
+      } finally {
+        setDailyLoading(false);
+      }
       return;
     }
     setCustomDate(dateStr);
@@ -354,14 +462,15 @@ export const HomePage: React.FC<Props> = ({
     const inBasket = isInBasket('article', String(art.id));
     const parsedDisplay = parseZhitiaoTitle(asText(art.dailyTitle || art.title), { coverPic: art.coverPic });
     const cleanInlineTitle = parseZhitiaoTitle(asText(art.title), { coverPic: art.coverPic }).inlineText || parsedDisplay.inlineText;
-    const isQuoteCard = !art.coverPic && parsedDisplay.isQuote;
+    const isQuoteCard = Boolean(art._freeQuote || (!art.coverPic && parsedDisplay.isQuote));
+    const isUnlocked = Boolean(metered && !isQuoteCard && (art._unlocked || unlockedKeys?.has(`article:${art.id}`)));
     return (
       <div
         key={art.id}
         data-tour={isFirstTourCard ? 'first-feed-card' : undefined}
         onMouseEnter={() => api.prefetchTarget({ kind: 'article', id: String(art.id) })}
         onTouchStart={() => api.prefetchTarget({ kind: 'article', id: String(art.id) })}
-        onClick={() => onOpenTarget({ kind: 'article', id: String(art.id), title: cleanInlineTitle, subtitle: art.subtitle, coverPic: art.coverPic })}
+        onClick={() => onOpenTarget({ kind: 'article', id: String(art.id), title: cleanInlineTitle, subtitle: art.subtitle, coverPic: art.coverPic, isQuote: isQuoteCard })}
         className={`bg-white rounded-2xl p-4 border transition cursor-pointer group ${
           active ? 'border-[#C3241E] ring-1 ring-[#C3241E]/20 shadow-sm' : 'border-[#EBE8E0] hover:border-[#D5CFC0] hover:shadow-sm'
         }`}
@@ -369,7 +478,7 @@ export const HomePage: React.FC<Props> = ({
         <div className="flex gap-3.5 items-stretch">
           <div className="flex-1 min-w-0 flex flex-col">
             {asText(art.cardTitle) ? (
-              <div className="mb-2">
+              <div className="mb-2 flex items-center gap-1.5 flex-wrap">
                 <span
                   className={`zt-ribbon whitespace-nowrap px-3 py-0.5 text-[11px] font-medium ${
                     featured ? 'bg-[#B52324] text-white' : 'bg-[#F3F1EC] text-[#6E6A61]'
@@ -377,11 +486,22 @@ export const HomePage: React.FC<Props> = ({
                 >
                   {asText(art.cardTitle)}
                 </span>
+                {isUnlocked && (
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-medium whitespace-nowrap">
+                    已解锁
+                  </span>
+                )}
               </div>
             ) : isQuoteCard ? (
               <div className="mb-2">
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FAF5E8] text-[#9A6E1C] text-[10px] font-medium">
                   <Sparkles className="w-3 h-3 text-[#D3AF66]" /> 名言金句
+                </span>
+              </div>
+            ) : isUnlocked ? (
+              <div className="mb-2">
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-medium">
+                  已解锁
                 </span>
               </div>
             ) : null}
@@ -414,7 +534,7 @@ export const HomePage: React.FC<Props> = ({
                 data-tour={isFirstTourCard ? 'first-card-basket-btn' : undefined}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onToggleBasket({ kind: 'article', id: String(art.id), title: cleanInlineTitle, subtitle: art.subtitle, coverPic: art.coverPic });
+                  onToggleBasket({ kind: 'article', id: String(art.id), title: cleanInlineTitle, subtitle: art.subtitle, coverPic: art.coverPic, isQuote: isQuoteCard });
                 }}
                 className={`shrink-0 whitespace-nowrap px-2 py-0.5 rounded-full text-[11px] flex items-center gap-1 cursor-pointer transition ${
                   inBasket ? 'bg-[#1F1E1B] text-white' : 'bg-[#F2F0EA] text-[#55524B] hover:bg-[#FCEAEA] hover:text-[#C3241E]'
@@ -644,12 +764,14 @@ export const HomePage: React.FC<Props> = ({
             </div>
           )}
 
-          {/* Active Historical Date Banner */}
+          {/* Active Date Banner */}
           {customDate && (
             <div className="bg-[#FCEAEA]/70 border border-[#F3D1D0] rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-2 text-xs text-[#8D1B17] font-medium min-w-0">
                 <CalendarDays className="w-4 h-4 shrink-0" />
-                <span className="whitespace-nowrap">历史日新 · {customDate}</span>
+                <span className="whitespace-nowrap">
+                  {customDate === todayStr ? '今日日新' : '历史日新'} · {customDate}
+                </span>
                 {customDayData?.totalCount != null && (
                   <span className="text-[11px] opacity-75 whitespace-nowrap">（共 {customDayData.totalCount} 篇）</span>
                 )}
@@ -659,16 +781,24 @@ export const HomePage: React.FC<Props> = ({
                   <button
                     onClick={() => {
                       const all = [customDayData.themeArticle, ...(customDayData.hotArticleList || [])].filter((a) => a && a.id);
-                      for (const a of all) {
-                        if (!isInBasket('article', String(a.id))) {
-                          onToggleBasket({
-                            kind: 'article',
+                      const batchItems = all
+                        .filter((a) => !isInBasket('article', String(a.id)))
+                        .map((a) => {
+                          const p = parseZhitiaoTitle(a.title, { coverPic: a.coverPic });
+                          return {
+                            kind: 'article' as const,
                             id: String(a.id),
-                            title: parseZhitiaoTitle(a.title, { coverPic: a.coverPic }).inlineText || a.title,
+                            title: p.inlineText || a.title,
                             subtitle: a.subtitle,
                             coverPic: a.coverPic,
-                          });
-                        }
+                            isQuote: Boolean(a._freeQuote || (!a.coverPic && p.isQuote)),
+                          };
+                        });
+                      if (!batchItems.length) return;
+                      if (onBatchAddBasket) {
+                        onBatchAddBasket(batchItems, `历史日新 · ${customDate}`);
+                      } else {
+                        for (const it of batchItems) onToggleBasket(it);
                       }
                     }}
                     className="px-2.5 py-1 rounded-full bg-white text-[#C3241E] border border-[#EFC6C4] text-[11px] font-medium hover:bg-[#C3241E] hover:text-white cursor-pointer transition whitespace-nowrap"
@@ -687,6 +817,20 @@ export const HomePage: React.FC<Props> = ({
                   <RotateCcw className="w-3 h-3" /> 返回最新
                 </button>
               </div>
+            </div>
+          )}
+
+          {!customDate && todayPendingTip && (
+            <div className="bg-[#FDF8EC] border border-[#EFE1BE] rounded-2xl px-3.5 py-2 flex items-center justify-between gap-2 text-xs text-[#7B5D1C]">
+              <span>{todayPendingTip}</span>
+              <button
+                type="button"
+                onClick={() => setTodayPendingTip('')}
+                className="p-1 rounded-lg hover:bg-black/5 text-[#7B5D1C] cursor-pointer shrink-0"
+                aria-label="关闭提示"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
           )}
 
@@ -719,6 +863,7 @@ export const HomePage: React.FC<Props> = ({
                           kind: 'article',
                           id: String(activeDay.sentenceArticle.id),
                           title: sq.inlineText,
+                          isQuote: true,
                         })
                       }
                       className="bg-white rounded-2xl p-5 border border-[#EBE8E0] hover:border-[#D5CFC0] cursor-pointer transition"
@@ -753,6 +898,8 @@ export const HomePage: React.FC<Props> = ({
                       const quoteText = formatQuoteMultiline(asText(inner?.content || inner?.title));
                       const credit = parseZhitiaoTitle(asText(inner?.author || inner?.source || inner?.title, '纸条摘抄')).inlineText;
                       const targetId = inner?.targetId || ex?.articleId;
+                      const isExtractQuote = Number(inner?.targetType) === 3 && !inner?.coverPic;
+                      const isUnlockedExtract = !isExtractQuote && Boolean(targetId && unlockedKeys?.has(`article:${targetId}`));
                       if (!quoteText) return null;
                       return (
                         <div
@@ -763,8 +910,10 @@ export const HomePage: React.FC<Props> = ({
                               kind: 'article',
                               id: String(targetId),
                               title:
-                                parseZhitiaoTitle(asText(inner?.title), { forceQuote: true }).inlineText ||
+                                parseZhitiaoTitle(asText(inner?.title), { coverPic: inner?.coverPic, forceQuote: isExtractQuote }).inlineText ||
                                 parseZhitiaoTitle(quoteText, { forceQuote: true }).inlineText.slice(0, 36),
+                              coverPic: inner?.coverPic || undefined,
+                              isQuote: isExtractQuote,
                             })
                           }
                           className="bg-white rounded-2xl p-4 border border-[#EBE8E0] hover:border-[#C3241E]/40 cursor-pointer transition flex flex-col justify-between"
@@ -772,9 +921,16 @@ export const HomePage: React.FC<Props> = ({
                           <p className="font-serif-zt text-sm leading-relaxed text-[#2C2A26] line-clamp-4 whitespace-pre-line">
                             {quoteText}
                           </p>
-                          <div className="mt-3 flex items-center justify-between text-[11px] text-[#8C887E]">
+                          <div className="mt-3 flex items-center justify-between gap-2 text-[11px] text-[#8C887E]">
                             <span className="truncate">{credit}</span>
-                            {inner?.praiseCount ? <span>★ {fmtCount(inner.praiseCount)}</span> : null}
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {metered && isUnlockedExtract && (
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200/70 text-[10px] font-medium">
+                                  已解锁
+                                </span>
+                              )}
+                              {inner?.praiseCount ? <span>★ {fmtCount(inner.praiseCount)}</span> : null}
+                            </div>
                           </div>
                         </div>
                       );
@@ -940,6 +1096,11 @@ export const HomePage: React.FC<Props> = ({
                         <span className="px-2.5 py-0.5 rounded-md text-xs font-medium bg-[#E8F4FA] text-[#1D7FA8] whitespace-nowrap shrink-0">
                           {t.tags || '真题作文'}
                         </span>
+                        {metered && (t._unlocked || unlockedKeys?.has(`topic:${t.id}`)) && (
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-medium whitespace-nowrap">
+                            已解锁
+                          </span>
+                        )}
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
@@ -977,7 +1138,14 @@ export const HomePage: React.FC<Props> = ({
                       className="bg-white rounded-2xl p-4 border border-[#EBE8E0] hover:border-[#C3241E]/40 cursor-pointer transition"
                     >
                       <div className="flex items-start justify-between gap-2">
-                        <h3 className="font-serif-zt font-bold text-base text-[#1F1E1B]">{cleanTitle}</h3>
+                        <div className="min-w-0 flex-1">
+                          <h3 className="font-serif-zt font-bold text-base text-[#1F1E1B]">{cleanTitle}</h3>
+                          {metered && (a._unlocked || unlockedKeys?.has(`article:${a.id}`)) && (
+                            <span className="inline-block mt-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-medium">
+                              已解锁
+                            </span>
+                          )}
+                        </div>
                         <button
                           data-tour={isFirstFanwenCard ? 'first-card-basket-btn' : undefined}
                           onClick={(e) => {

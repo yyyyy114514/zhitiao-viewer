@@ -41,9 +41,9 @@ export async function fetchClientAudioBytes(
   mp3Url: string,
   opts: { onProgress?: (loadedBytes: number, totalBytes: number) => void; timeoutMs?: number; signal?: AbortSignal } = {}
 ): Promise<{ bytes: Uint8Array; blob: Blob }> {
-  const cleanUrl = upgradeZhitiaoHttps(mp3Url);
+  const cleanUrl = mp3Url.startsWith('/api/') ? mp3Url : upgradeZhitiaoHttps(mp3Url);
   if (!cleanUrl) throw new Error('无效的音频地址');
-  const streamUrl = `/api/v1/audio-stream?url=${encodeURIComponent(cleanUrl)}`;
+  const streamUrl = cleanUrl.startsWith('/api/') ? cleanUrl : `/api/v1/audio-stream?url=${encodeURIComponent(cleanUrl)}`;
   const tk = getVisitorToken();
   const headers: Record<string, string> = {};
   if (tk) headers['X-Visitor-Token'] = tk;

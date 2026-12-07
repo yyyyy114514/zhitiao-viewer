@@ -18,6 +18,110 @@ const STOP = new Set([
 ]);
 const WORD_RE = /[a-z0-9]+/g;
 
+function parseBoolLike(val) {
+  if (val === true || val === 1) return true;
+  if (val === false || val === 0) return false;
+  if (typeof val === 'string') {
+    const low = val.trim().toLowerCase();
+    if (low === 'true' || low === '1' || low === 'yes' || low === 'on') return true;
+    if (low === 'false' || low === '0' || low === 'no' || low === 'off') return false;
+  }
+  return undefined;
+}
+
+function parseActivationModeLike(val) {
+  const b = parseBoolLike(val);
+  if (b !== undefined) return b;
+  if (typeof val === 'string') {
+    const low = val.trim().toLowerCase();
+    if (
+      low === 'first_use' ||
+      low === 'activation' ||
+      low === 'on_first_use' ||
+      low === 'first_entry' ||
+      low === 'activate'
+    ) {
+      return true;
+    }
+    if (low === 'immediate' || low === 'created' || low === 'now' || low === 'fixed') {
+      return false;
+    }
+  }
+  return undefined;
+}
+
+function splitInviteCodesRaw(raw, maxCount = 20) {
+  const tokens = [];
+  const pushStr = (s) => {
+    for (const part of String(s || '').split(/[\s,，;；\r\n]+/)) {
+      const clean = part.trim();
+      if (clean) tokens.push(clean);
+    }
+  };
+  if (Array.isArray(raw)) {
+    for (const item of raw) pushStr(item);
+  } else if (raw !== undefined && raw !== null) {
+    pushStr(raw);
+  }
+  const seen = new Set();
+  const out = [];
+  for (const t of tokens) {
+    if (seen.has(t)) continue;
+    seen.add(t);
+    out.push(t);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+function parseInviteCodesInput(raw, maxCount = 20) {
+  return splitInviteCodesRaw(raw, maxCount * 2)
+    .filter((c) => /^[a-zA-Z0-9_-]{4,32}$/.test(c))
+    .slice(0, maxCount);
+}
+
+function isFreeShortQuoteObj(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  if (obj.kind && obj.kind !== 'article') return false;
+  if (typeof obj.topic === 'string' || obj.aiAnalysis !== undefined) return false;
+  if (obj.conception !== undefined || obj.htmlContent !== undefined || (obj.circle && typeof obj.circle === 'object')) return false;
+  if (obj.isModelEssay) return false;
+
+  const cover = String(obj.coverPic || obj.cover_pic || obj.impressionPic || '').trim();
+  if (cover) return false;
+
+  const html = String(obj.contentHtml || obj.html || '');
+  if (html && /<img\b/i.test(html)) return false;
+
+  const rawText =
+    String(obj.text || obj.plain_text || '').trim() ||
+    (html ? htmlToText(html, { markdown: false }) : String(obj.content || '').replace(/<[^>]+>/g, '').trim());
+  const textLen = rawText.replace(/\s+/g, '').length;
+  const wordCount = Math.max(Number(obj.wordCount || obj.word_count || 0) || 0, textLen);
+
+  const title = String(obj.title || '').trim();
+  if (!title || title.includes('｜')) return false;
+
+  const parsed = parseQuoteTitle(title, { coverPic: '', wordCount });
+  if (parsed.isQuote && wordCount <= 700) return true;
+
+  if (!title.includes('|') && wordCount > 0 && wordCount <= 260) {
+    const catParts = [
+      obj.category,
+      obj.categoryName,
+      obj.primaryHomeContentCategory,
+      ...(Array.isArray(obj.articlePrimaryCategory) ? obj.articlePrimaryCategory : []),
+      ...(Array.isArray(obj.articleSecondaryCategory) ? obj.articleSecondaryCategory : []),
+      ...(obj.categories && Array.isArray(obj.categories.primary) ? obj.categories.primary : []),
+      ...(obj.categories && Array.isArray(obj.categories.secondary) ? obj.categories.secondary : []),
+    ]
+      .filter(Boolean)
+      .join(' ');
+    if (/句子|名言|金句/.test(catParts)) return true;
+  }
+  return false;
+}
+
 function tokenize(text) {
   const out = [];
   if (!text) return out;
@@ -737,9 +841,26 @@ class Store {
         max_uses INTEGER DEFAULT 0,
         used_count INTEGER DEFAULT 0,
         expires_at INTEGER DEFAULT 0,
+        activate_on_first_use INTEGER DEFAULT 0,
+        duration_ms INTEGER DEFAULT 0,
+        activated_at INTEGER DEFAULT 0,
         enabled INTEGER DEFAULT 1,
+        metered_enabled INTEGER DEFAULT 0,
+        post_quota INTEGER DEFAULT 0,
+        unlocked_count INTEGER DEFAULT 0,
         created_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS invite_unlocked_items (
+        invite_code TEXT NOT NULL,
+        doc_key TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        title TEXT DEFAULT '',
+        unlocked_at INTEGER NOT NULL,
+        PRIMARY KEY (invite_code, doc_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_invite_unlocked_code ON invite_unlocked_items(invite_code, unlocked_at DESC);
 
       CREATE TABLE IF NOT EXISTS blacklist (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -783,6 +904,29 @@ class Store {
       );
       CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(ts DESC);
     `);
+
+    // Safe in-place migration for invite_codes metered browsing & first-entry activation columns
+    try {
+      const invCols = new Set(this.db.prepare('PRAGMA table_info(invite_codes)').all().map((c) => c.name));
+      if (!invCols.has('metered_enabled')) {
+        this.db.exec('ALTER TABLE invite_codes ADD COLUMN metered_enabled INTEGER DEFAULT 0');
+      }
+      if (!invCols.has('post_quota')) {
+        this.db.exec('ALTER TABLE invite_codes ADD COLUMN post_quota INTEGER DEFAULT 0');
+      }
+      if (!invCols.has('unlocked_count')) {
+        this.db.exec('ALTER TABLE invite_codes ADD COLUMN unlocked_count INTEGER DEFAULT 0');
+      }
+      if (!invCols.has('activate_on_first_use')) {
+        this.db.exec('ALTER TABLE invite_codes ADD COLUMN activate_on_first_use INTEGER DEFAULT 0');
+      }
+      if (!invCols.has('duration_ms')) {
+        this.db.exec('ALTER TABLE invite_codes ADD COLUMN duration_ms INTEGER DEFAULT 0');
+      }
+      if (!invCols.has('activated_at')) {
+        this.db.exec('ALTER TABLE invite_codes ADD COLUMN activated_at INTEGER DEFAULT 0');
+      }
+    } catch {}
 
     // Ensure default settings exist
     const existing = this.db.prepare('SELECT key FROM settings').all();
@@ -886,7 +1030,12 @@ class Store {
   // ---------- Feed Cache (Persistent across restarts + Offline fallback) ----------
   getFeedCache(cacheKey, allowStale = false) {
     const lruHit = this.lruGet('fc:' + cacheKey);
-    if (lruHit !== null) return { hit: true, stale: false, data: lruHit };
+    if (lruHit !== null) {
+      if (lruHit && typeof lruHit === 'object' && lruHit.__fcWrap) {
+        return { hit: true, stale: false, data: lruHit.data, updatedAt: lruHit.updatedAt };
+      }
+      return { hit: true, stale: false, data: lruHit, updatedAt: Date.now() };
+    }
 
     const row = this.db.prepare('SELECT payload_json, expires_at, updated_at FROM feed_cache WHERE cache_key = ?').get(cacheKey);
     if (!row) return { hit: false, stale: false, data: null };
@@ -895,7 +1044,9 @@ class Store {
     if (isStale && !allowStale) return { hit: false, stale: true, data: null };
     try {
       const data = JSON.parse(row.payload_json);
-      if (!isStale) this.lruSet('fc:' + cacheKey, data, Math.min(row.expires_at - now, 120000));
+      if (!isStale) {
+        this.lruSet('fc:' + cacheKey, { __fcWrap: true, data, updatedAt: row.updated_at }, Math.min(row.expires_at - now, 120000));
+      }
       return { hit: true, stale: isStale, data, updatedAt: row.updated_at };
     } catch {
       return { hit: false, stale: false, data: null };
@@ -909,7 +1060,7 @@ class Store {
     this.db
       .prepare('INSERT OR REPLACE INTO feed_cache (cache_key, payload_json, updated_at, expires_at) VALUES (?, ?, ?, ?)')
       .run(cacheKey, json, now, exp);
-    this.lruSet('fc:' + cacheKey, data, Math.min(ttlSec * 1000, 120000));
+    this.lruSet('fc:' + cacheKey, { __fcWrap: true, data, updatedAt: now }, Math.min(ttlSec * 1000, 120000));
   }
 
   clearFeedCache() {
@@ -1000,16 +1151,24 @@ class Store {
         /<img\b/i.test(exHtml)
     );
     const hasNotes = Boolean(/TextRemarks|pic_article_notes_/i.test(htmlBlob) || /TextRemarks|pic_article_notes_/i.test(exHtml));
-    const parsedT = row.kind === 'article' ? parseQuoteTitle(row.title || '', { coverPic: row.cover_pic, wordCount }) : { isQuote: false };
-    const isQuote = Boolean(
-      row.kind === 'article' &&
-        !hasCover &&
-        (parsedT.isQuote || (wordCount > 0 && wordCount <= 260 && /句子|名言|金句/.test(row.category || '')))
-    );
     const tagsList = extractTagsList(row.category || '', p);
     const isModelEssay = Boolean(
       p.isModelEssay ||
         (row.kind === 'article' && /范文|满分|高分|标杆|议论文|记叙文/.test(`${row.category || ''} ${tagsList.join(' ')} ${row.title || ''} ${row.subtitle || ''}`))
+    );
+    const isQuote = Boolean(
+      row.kind === 'article' &&
+        isFreeShortQuoteObj({
+          kind: row.kind,
+          title: row.title || '',
+          coverPic: row.cover_pic || '',
+          contentHtml: htmlBlob,
+          plain_text: plain,
+          wordCount,
+          category: row.category || '',
+          categories: p.categories,
+          isModelEssay,
+        })
     );
     const praiseCount = Number(p.praiseCount || p.praise_count || p.concernCount || 0) || 0;
     const collectCount = Number(p.collectCount || p.collect_count || 0) || 0;
@@ -1368,15 +1527,29 @@ class Store {
     return { ok: true, imported, skipped, total: this.archiveStats().total };
   }
 
-  listArchive({ kind = '', q = '', limit = 30, offset = 0 } = {}) {
+  listArchive({ kind = '', q = '', limit = 30, offset = 0, meteredUnlockedSet = null } = {}) {
     const lim = clampInt(limit, 30, 1, 100);
     const off = clampInt(offset, 0, 0, 100000);
     if (q && q.trim()) {
-      return this.searchArchive(q.trim(), { kind, limit: lim, offset: off });
+      return this.searchArchive(q.trim(), { kind, limit: lim, offset: off, meteredUnlockedSet });
     }
     const where = kind ? 'WHERE kind = ?' : '';
     const args = kind ? [kind] : [];
     const hasBl = this._blacklist.length > 0;
+    const applyMeteredSnippet = (rows) => {
+      if (!(meteredUnlockedSet instanceof Set)) return rows;
+      return rows.map((r) => {
+        const doc = this.docs.get(r.doc_key);
+        const isFreeOrUnlocked = Boolean((doc && doc.is_quote) || meteredUnlockedSet.has(r.doc_key));
+        if (isFreeOrUnlocked) return { ...r, _unlocked: meteredUnlockedSet.has(r.doc_key), _freeQuote: Boolean(doc && doc.is_quote) };
+        const raw = String(r.snippet || '').trim();
+        return {
+          ...r,
+          snippet: raw.length > 48 ? raw.slice(0, 48) + '…' : raw,
+          _locked: true,
+        };
+      });
+    };
     if (!hasBl) {
       const total = this.db.prepare(`SELECT COUNT(*) AS c FROM archive_docs ${where}`).get(...args).c;
       const rows = this.db
@@ -1385,7 +1558,7 @@ class Store {
            FROM archive_docs ${where} ORDER BY archived_at DESC LIMIT ? OFFSET ?`
         )
         .all(...args, lim, off);
-      return { total, offset: off, limit: lim, hits: rows };
+      return { total, offset: off, limit: lim, hits: applyMeteredSnippet(rows) };
     }
     const allRows = this.db
       .prepare(
@@ -1394,10 +1567,10 @@ class Store {
       )
       .all(...args)
       .filter((r) => !this.isDocBlacklisted({ kind: r.kind, id: r.item_id, title: r.title, text: r.snippet }));
-    return { total: allRows.length, offset: off, limit: lim, hits: allRows.slice(off, off + lim) };
+    return { total: allRows.length, offset: off, limit: lim, hits: applyMeteredSnippet(allRows.slice(off, off + lim)) };
   }
 
-  searchArchive(query, { kind = '', limit = 20, offset = 0 } = {}) {
+  searchArchive(query, { kind = '', limit = 20, offset = 0, meteredUnlockedSet = null } = {}) {
     const lim = clampInt(limit, 20, 1, 100);
     const off = clampInt(offset, 0, 0, 100000);
     const qs = [...new Set(tokenize(query))];
@@ -1422,6 +1595,7 @@ class Store {
       }
     }
 
+    const isMetered = meteredUnlockedSet instanceof Set;
     const ranked = [];
     for (const [docKey, sc] of scores) {
       const doc = this.docs.get(docKey);
@@ -1436,22 +1610,31 @@ class Store {
     }
     ranked.sort((a, b) => b.score - a.score);
 
-    const hits = ranked.slice(off, off + lim).map(({ doc, score, coverage }) => ({
-      doc_key: doc.doc_key,
-      kind: doc.kind,
-      item_id: doc.item_id,
-      title: doc.title,
-      subtitle: doc.subtitle,
-      author: doc.author,
-      cover_pic: doc.cover_pic,
-      category: doc.category,
-      grades: doc.grades,
-      has_audio: doc.has_audio,
-      archived_at: doc.archived_at,
-      score: Number(score.toFixed(3)),
-      coverage: Number(coverage.toFixed(2)),
-      snippet: this._makeSnippet(doc.plain_text, qs),
-    }));
+    const hits = ranked.slice(off, off + lim).map(({ doc, score, coverage }) => {
+      const unlocked = isMetered ? meteredUnlockedSet.has(doc.doc_key) : false;
+      const locked = isMetered && !doc.is_quote && !unlocked;
+      const plain = String(doc.plain_text || '').trim();
+      const snippet = locked
+        ? plain.slice(0, 48) + (plain.length > 48 ? '…' : '')
+        : this._makeSnippet(doc.plain_text, qs);
+      return {
+        doc_key: doc.doc_key,
+        kind: doc.kind,
+        item_id: doc.item_id,
+        title: doc.title,
+        subtitle: doc.subtitle,
+        author: doc.author,
+        cover_pic: doc.cover_pic,
+        category: doc.category,
+        grades: doc.grades,
+        has_audio: doc.has_audio,
+        archived_at: doc.archived_at,
+        score: Number(score.toFixed(3)),
+        coverage: Number(coverage.toFixed(2)),
+        snippet,
+        ...(isMetered ? { _locked: locked, _unlocked: unlocked, _freeQuote: Boolean(doc.is_quote) } : {}),
+      };
+    });
 
     return { total: ranked.length, offset: off, limit: lim, query, hits, took: Date.now() - t0 };
   }
@@ -1553,9 +1736,10 @@ class Store {
     return { totalDocs, byKind, topCategories, topAuthors, years };
   }
 
-  advancedSearchArchive(rawSpec = {}) {
+  advancedSearchArchive(rawSpec = {}, { meteredUnlockedSet = null } = {}) {
     const t0 = Date.now();
     const spec = rawSpec && rawSpec.fields ? rawSpec : normalizeAdvancedSpec(rawSpec);
+    const isMetered = meteredUnlockedSet instanceof Set;
     const queryBag = [
       ...spec.generalWords,
       ...spec.mustWords,
@@ -1570,29 +1754,44 @@ class Store {
     const hits = [];
     for (const doc of this.docs.values()) {
       if (this.isDocBlacklisted(doc)) continue;
+      const lockedForMetered = isMetered && !doc.is_quote && !meteredUnlockedSet.has(doc.doc_key);
       let sc = 0;
       if (qs.length > 0) {
-        let matchedTerms = 0;
-        for (const t of qs) {
-          const tf = doc._tf ? doc._tf.get(t) : 0;
-          if (!tf) continue;
-          const df = this.df.get(t) || 1;
-          sc += (1 + Math.log(tf)) * Math.log(1 + N / df) * termWeight(t);
-          matchedTerms++;
+        if (lockedForMetered) {
+          const safeMeta = `${doc.title || ''} ${doc.subtitle || ''} ${doc.author || ''} ${(doc.tags_list || []).join(' ')} ${String(doc.plain_text || '').slice(0, 48)}`.toLowerCase();
+          let metaHits = 0;
+          for (const t of qs) if (safeMeta.includes(t)) metaHits++;
+          if (metaHits > 0) sc = 1 + metaHits * 2;
+        } else {
+          let matchedTerms = 0;
+          for (const t of qs) {
+            const tf = doc._tf ? doc._tf.get(t) : 0;
+            if (!tf) continue;
+            const df = this.df.get(t) || 1;
+            sc += (1 + Math.log(tf)) * Math.log(1 + N / df) * termWeight(t);
+            matchedTerms++;
+          }
+          const cov = matchedTerms / qs.length;
+          sc *= 0.6 + 0.8 * cov;
+          const tl = doc.title.toLowerCase();
+          let th = 0;
+          for (const t of qs) if (tl.includes(t)) th++;
+          if (th) sc *= 1 + 2 * Math.min(th / qs.length, 1);
         }
-        const cov = matchedTerms / qs.length;
-        sc *= 0.6 + 0.8 * cov;
-        const tl = doc.title.toLowerCase();
-        let th = 0;
-        for (const t of qs) if (tl.includes(t)) th++;
-        if (th) sc *= 1 + 2 * Math.min(th / qs.length, 1);
       } else {
         // Pure filter browse without keywords: favor recently archived & popular docs slightly
         sc = 1 + Math.log1p(doc.hot_score || 0) * 0.15;
       }
 
-      const item = this._docToUnifiedItem(doc, sc, qs);
-      if (!evaluateAdvancedFilter(item, doc.plain_text, spec)) continue;
+      const item = this._docToUnifiedItem(doc, sc, lockedForMetered ? [] : qs);
+      if (lockedForMetered) {
+        const safeTeaser = String(doc.plain_text || '').trim().slice(0, 48);
+        item.snippet = safeTeaser + (String(doc.plain_text || '').trim().length > 48 ? '…' : '');
+      }
+      const evalBody = lockedForMetered
+        ? `${item.title || ''} ${item.subtitle || ''} ${String(doc.plain_text || '').slice(0, 48)}`
+        : doc.plain_text;
+      if (!evaluateAdvancedFilter(item, evalBody, spec)) continue;
       hits.push(item);
     }
 
@@ -1802,23 +2001,255 @@ class Store {
     return data;
   }
 
-  // ---------- Invite Codes ----------
-  listInvites() {
-    return this.db.prepare('SELECT * FROM invite_codes ORDER BY created_at DESC').all();
+  // ---------- Invite Codes & Per-Invite Metered Post Quotas ----------
+  _formatInviteRow(row, liveUnlockedCount = null) {
+    if (!row) return null;
+    const meteredEnabled = Number(row.metered_enabled ? 1 : 0);
+    const postQuota = Math.max(0, Math.floor(Number(row.post_quota || 0)));
+    const unlockedCount =
+      liveUnlockedCount !== null
+        ? Math.max(0, Number(liveUnlockedCount || 0))
+        : Number(
+            (this.db.prepare('SELECT COUNT(*) AS c FROM invite_unlocked_items WHERE invite_code = ?').get(row.code) || {}).c || 0
+          );
+    const expiresAt = Math.max(0, Number(row.expires_at || 0));
+    const activateOnFirstUse = Number(row.activate_on_first_use ? 1 : 0);
+    const durationMs = Math.max(0, Number(row.duration_ms || 0));
+    const activatedAt = Math.max(0, Number(row.activated_at || 0));
+    const pendingActivation = Boolean(activateOnFirstUse && durationMs > 0 && activatedAt === 0 && expiresAt === 0);
+    return {
+      ...row,
+      enabled: Number(row.enabled ? 1 : 0),
+      max_uses: 0,
+      used_count: Math.max(0, Number(row.used_count || 0)),
+      expires_at: expiresAt,
+      activate_on_first_use: activateOnFirstUse,
+      duration_ms: durationMs,
+      activated_at: activatedAt,
+      pending_activation: pendingActivation,
+      metered_enabled: meteredEnabled,
+      post_quota: postQuota,
+      unlocked_count: unlockedCount,
+      remaining_quota: meteredEnabled ? Math.max(0, postQuota - unlockedCount) : null,
+    };
   }
 
-  createInvite({ code, note = '', maxUses = 0, expiresAt = 0 }) {
+  getInvite(code) {
+    const clean = String(code || '').trim();
+    if (!clean) return null;
+    const row = this.db.prepare('SELECT * FROM invite_codes WHERE code = ?').get(clean);
+    return this._formatInviteRow(row);
+  }
+
+  listInvites() {
+    const rows = this.db
+      .prepare(
+        `SELECT ic.*,
+                (SELECT COUNT(*) FROM invite_unlocked_items iu WHERE iu.invite_code = ic.code) AS live_unlocked_count
+         FROM invite_codes ic
+         ORDER BY ic.created_at DESC`
+      )
+      .all();
+    return rows.map((r) => {
+      const liveCount = Number(r.live_unlocked_count || 0);
+      const copy = { ...r };
+      delete copy.live_unlocked_count;
+      return this._formatInviteRow(copy, liveCount);
+    });
+  }
+
+  createInvite({
+    code,
+    note = '',
+    expiresAt = 0,
+    durationMs,
+    activateOnFirstUse,
+    activationMode,
+    timerOnFirstUse,
+    firstUseTimer,
+    meteredEnabled,
+    metered,
+    billingEnabled,
+    billing,
+    postQuota,
+    quota,
+  }) {
     const clean = String(code || '').trim();
     if (!/^[a-zA-Z0-9_-]{4,32}$/.test(clean)) throw new Error('invalid_invite_code');
+    const now = Date.now();
+    const rawQuota = postQuota !== undefined ? postQuota : quota;
+    const parsedQuota = Math.max(0, Math.min(1000000, Math.floor(Number(rawQuota || 0) || 0)));
+    const rawMetered =
+      meteredEnabled !== undefined
+        ? meteredEnabled
+        : metered !== undefined
+        ? metered
+        : billingEnabled !== undefined
+        ? billingEnabled
+        : billing;
+    const meteredBool = parseBoolLike(rawMetered);
+    // Auto-enable metering when caller explicitly passes postQuota > 0 without specifying metered=false
+    const meteredInt = meteredBool !== undefined ? (meteredBool ? 1 : 0) : parsedQuota > 0 ? 1 : 0;
+
+    const rawAct =
+      activateOnFirstUse !== undefined
+        ? activateOnFirstUse
+        : activationMode !== undefined
+        ? activationMode
+        : timerOnFirstUse !== undefined
+        ? timerOnFirstUse
+        : firstUseTimer;
+    const actInt = parseActivationModeLike(rawAct) ? 1 : 0;
+
+    let finalDurationMs = 0;
+    let finalExpiresAt = 0;
+    if (durationMs !== undefined && durationMs !== null && durationMs !== '') {
+      const parsedDur = Math.max(0, Math.round(Number(durationMs) || 0));
+      finalDurationMs = parsedDur;
+      if (parsedDur > 0) {
+        finalExpiresAt = actInt ? 0 : now + parsedDur;
+      }
+    } else if (Number(expiresAt) > 0) {
+      const absExp = Math.round(Number(expiresAt));
+      if (actInt) {
+        finalDurationMs = Math.max(1000, absExp - now);
+        finalExpiresAt = 0;
+      } else {
+        finalExpiresAt = absExp;
+        finalDurationMs = Math.max(0, absExp - now);
+      }
+    }
+
     this.db
-      .prepare('INSERT INTO invite_codes (code, note, max_uses, used_count, expires_at, enabled, created_at) VALUES (?, ?, ?, 0, ?, 1, ?)')
-      .run(clean, String(note || '').slice(0, 200), Math.max(0, Number(maxUses || 0)), Math.max(0, Number(expiresAt || 0)), Date.now());
-    return this.db.prepare('SELECT * FROM invite_codes WHERE code = ?').get(clean);
+      .prepare(
+        `INSERT INTO invite_codes (code, note, max_uses, used_count, expires_at, activate_on_first_use, duration_ms, activated_at, enabled, metered_enabled, post_quota, unlocked_count, created_at)
+         VALUES (?, ?, 0, 0, ?, ?, ?, 0, 1, ?, ?, 0, ?)`
+      )
+      .run(
+        clean,
+        String(note || '').slice(0, 200),
+        finalExpiresAt,
+        finalDurationMs > 0 ? actInt : 0,
+        finalDurationMs,
+        meteredInt,
+        parsedQuota,
+        now
+      );
+    return this.getInvite(clean);
+  }
+
+  updateInvite(code, patch = {}) {
+    const clean = String(code || '').trim();
+    if (!clean) return null;
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db.prepare('SELECT * FROM invite_codes WHERE code = ?').get(clean);
+      if (!row) {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+      const nextNote = patch.note !== undefined ? String(patch.note || '').slice(0, 200) : row.note;
+      const enabledBool = parseBoolLike(patch.enabled);
+      const nextEnabled = enabledBool !== undefined ? (enabledBool ? 1 : 0) : Number(row.enabled ? 1 : 0);
+      const meteredRaw =
+        patch.meteredEnabled !== undefined
+          ? patch.meteredEnabled
+          : patch.metered !== undefined
+          ? patch.metered
+          : patch.billingEnabled !== undefined
+          ? patch.billingEnabled
+          : patch.billing;
+      const meteredBool = parseBoolLike(meteredRaw);
+      const nextMetered = meteredBool !== undefined ? (meteredBool ? 1 : 0) : Number(row.metered_enabled ? 1 : 0);
+
+      let nextQuota = Math.max(0, Math.floor(Number(row.post_quota || 0)));
+      const absQuotaRaw = patch.postQuota !== undefined ? patch.postQuota : patch.quota;
+      if (absQuotaRaw !== undefined && absQuotaRaw !== '' && absQuotaRaw !== null) {
+        const parsedAbs = Math.floor(Number(absQuotaRaw));
+        if (Number.isFinite(parsedAbs)) nextQuota = Math.max(0, Math.min(1000000, parsedAbs));
+      }
+      if (patch.addQuota !== undefined && patch.addQuota !== '' && patch.addQuota !== null) {
+        const delta = Math.floor(Number(patch.addQuota));
+        if (Number.isFinite(delta)) nextQuota = Math.max(0, Math.min(1000000, nextQuota + delta));
+      }
+
+      const actRaw =
+        patch.activateOnFirstUse !== undefined
+          ? patch.activateOnFirstUse
+          : patch.activationMode !== undefined
+          ? patch.activationMode
+          : patch.timerOnFirstUse !== undefined
+          ? patch.timerOnFirstUse
+          : patch.firstUseTimer;
+      const parsedAct = parseActivationModeLike(actRaw);
+      let nextActMode = parsedAct !== undefined ? (parsedAct ? 1 : 0) : Number(row.activate_on_first_use ? 1 : 0);
+      let nextDurMs = Math.max(0, Number(row.duration_ms || 0));
+      let nextExpAt = Math.max(0, Number(row.expires_at || 0));
+      let nextActivatedAt = Math.max(0, Number(row.activated_at || 0));
+
+      if (parseBoolLike(patch.resetActivation) === true) {
+        nextActivatedAt = 0;
+        if (nextActMode && nextDurMs > 0) nextExpAt = 0;
+      }
+
+      if (patch.durationMs !== undefined && patch.durationMs !== '' && patch.durationMs !== null) {
+        nextDurMs = Math.max(0, Math.round(Number(patch.durationMs) || 0));
+        if (nextDurMs === 0) {
+          nextExpAt = 0;
+          nextActivatedAt = 0;
+          nextActMode = 0;
+        } else if (nextActMode === 1 && nextActivatedAt === 0) {
+          nextExpAt = 0;
+        } else {
+          nextExpAt = now + nextDurMs;
+        }
+      } else if (patch.expiresAt !== undefined && patch.expiresAt !== '' && patch.expiresAt !== null) {
+        nextExpAt = Math.max(0, Math.round(Number(patch.expiresAt) || 0));
+        if (nextExpAt === 0) {
+          nextDurMs = 0;
+          nextActivatedAt = 0;
+          nextActMode = 0;
+        }
+      } else if (parsedAct !== undefined) {
+        if (nextActMode === 1 && nextActivatedAt === 0 && nextExpAt > now) {
+          if (nextDurMs <= 0) nextDurMs = Math.max(60000, nextExpAt - now);
+          nextExpAt = 0;
+        } else if (nextActMode === 0 && nextExpAt === 0 && nextDurMs > 0) {
+          nextExpAt = now + nextDurMs;
+        }
+      }
+
+      const liveUsed = Number(
+        (this.db.prepare('SELECT COUNT(*) AS c FROM invite_unlocked_items WHERE invite_code = ?').get(clean) || {}).c || 0
+      );
+      this.db
+        .prepare(
+          `UPDATE invite_codes
+           SET note = ?, max_uses = 0, expires_at = ?, activate_on_first_use = ?, duration_ms = ?, activated_at = ?, enabled = ?, metered_enabled = ?, post_quota = ?, unlocked_count = ?
+           WHERE code = ?`
+        )
+        .run(nextNote, nextExpAt, nextDurMs > 0 ? nextActMode : 0, nextDurMs, nextActivatedAt, nextEnabled, nextMetered, nextQuota, liveUsed, clean);
+      this.db.exec('COMMIT');
+      return this.getInvite(clean);
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
   }
 
   deleteInvite(code) {
-    const info = this.db.prepare('DELETE FROM invite_codes WHERE code = ?').run(String(code));
-    return info.changes > 0;
+    const clean = String(code || '').trim();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM invite_unlocked_items WHERE invite_code = ?').run(clean);
+      const info = this.db.prepare('DELETE FROM invite_codes WHERE code = ?').run(clean);
+      this.db.exec('COMMIT');
+      return info.changes > 0;
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
   }
 
   isInviteActive(code) {
@@ -1828,20 +2259,543 @@ class Store {
     return true;
   }
 
-  consumeInvite(code) {
-    const row = this.db.prepare('SELECT * FROM invite_codes WHERE code = ?').get(String(code || '').trim());
-    if (!row || !row.enabled) return { ok: false, reason: 'invalid_code' };
-    if (row.expires_at > 0 && row.expires_at < Date.now()) return { ok: false, reason: 'expired_code' };
-    if (row.max_uses > 0 && row.used_count >= row.max_uses) return { ok: false, reason: 'quota_exceeded' };
-    this.db.prepare('UPDATE invite_codes SET used_count = used_count + 1 WHERE code = ?').run(row.code);
+  activateInviteIfNeeded(code, now = Date.now()) {
+    const clean = String(code || '').trim();
+    if (!clean) return null;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db.prepare('SELECT * FROM invite_codes WHERE code = ?').get(clean);
+      if (
+        row &&
+        row.enabled &&
+        row.activate_on_first_use &&
+        Number(row.duration_ms || 0) > 0 &&
+        !Number(row.activated_at || 0) &&
+        !Number(row.expires_at || 0)
+      ) {
+        const expAt = now + Math.round(Number(row.duration_ms));
+        this.db
+          .prepare('UPDATE invite_codes SET activated_at = ?, expires_at = ? WHERE code = ?')
+          .run(now, expAt, row.code);
+      }
+      this.db.exec('COMMIT');
+      return this.getInvite(clean);
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+  }
+
+  consumeInvite(code, { skipIncrement = false } = {}) {
+    const clean = String(code || '').trim();
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db.prepare('SELECT * FROM invite_codes WHERE code = ?').get(clean);
+      if (!row || !row.enabled) {
+        this.db.exec('ROLLBACK');
+        return { ok: false, reason: 'invalid_code' };
+      }
+      if (row.expires_at > 0 && row.expires_at < now) {
+        this.db.exec('ROLLBACK');
+        return { ok: false, reason: 'expired_code' };
+      }
+      if (!skipIncrement) {
+        this.db.prepare('UPDATE invite_codes SET used_count = used_count + 1 WHERE code = ?').run(row.code);
+      }
+      // First-entry activation timer: starts immediately upon entering the site (unrelated to spending post quota)
+      if (
+        row.activate_on_first_use &&
+        Number(row.duration_ms || 0) > 0 &&
+        !Number(row.activated_at || 0) &&
+        !Number(row.expires_at || 0)
+      ) {
+        this.db
+          .prepare('UPDATE invite_codes SET activated_at = ?, expires_at = ? WHERE code = ?')
+          .run(now, now + Math.round(Number(row.duration_ms)), row.code);
+      }
+      this.db.exec('COMMIT');
+      const updated = this.getInvite(row.code);
+      return {
+        ok: true,
+        code: row.code,
+        note: row.note,
+        expiresAt: Number(updated ? updated.expires_at : row.expires_at || 0),
+        activateOnFirstUse: Boolean(updated && updated.activate_on_first_use),
+        durationMs: Number(updated ? updated.duration_ms : row.duration_ms || 0),
+        activatedAt: Number(updated ? updated.activated_at : row.activated_at || 0),
+        meteredEnabled: Boolean(updated && updated.metered_enabled),
+        postQuota: Number(updated ? updated.post_quota : 0),
+        unlockedCount: Number(updated ? updated.unlocked_count : 0),
+        remainingQuota: updated ? updated.remaining_quota : null,
+      };
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+  }
+
+  _buildInviteSelfInfo(inv, now = Date.now()) {
+    if (!inv) return null;
+    const expiresAt = Math.max(0, Number(inv.expires_at || 0));
+    const activateOnFirstUse = Boolean(inv.activate_on_first_use);
+    const durationMs = Math.max(0, Number(inv.duration_ms || 0));
+    const activatedAt = Math.max(0, Number(inv.activated_at || 0));
+    const pendingActivation = Boolean(activateOnFirstUse && durationMs > 0 && activatedAt === 0 && expiresAt === 0);
+    const expired = Boolean(expiresAt > 0 && expiresAt < now);
+    const enabled = Boolean(inv.enabled);
+    const active = Boolean(enabled && !expired);
+    const remainingMs = expiresAt > 0 ? Math.max(0, expiresAt - now) : pendingActivation ? durationMs : null;
+    const remainingDays = remainingMs !== null ? Math.max(0, Number((remainingMs / 86400000).toFixed(2))) : null;
+    const metered = Boolean(inv.metered_enabled);
+    const total = Math.max(0, Math.floor(Number(inv.post_quota || 0)));
+    const used = Math.max(0, Math.floor(Number(inv.unlocked_count || 0)));
+    const remaining = metered ? Math.max(0, total - used) : null;
     return {
-      ok: true,
-      code: row.code,
-      note: row.note,
-      expiresAt: Number(row.expires_at || 0),
-      maxUses: Number(row.max_uses || 0),
-      usedCount: Number(row.used_count || 0) + 1,
+      code: inv.code,
+      note: inv.note || '',
+      active,
+      enabled,
+      expired,
+      createdAt: Math.max(0, Number(inv.created_at || 0)),
+      expiresAt,
+      activateOnFirstUse,
+      durationMs,
+      activatedAt,
+      pendingActivation,
+      remainingMs,
+      remainingDays,
+      metered,
+      total,
+      used,
+      remaining,
     };
+  }
+
+  consumeInviteBatch(rawCodes, { skipIncrementSet = new Set() } = {}) {
+    const tokens = splitInviteCodesRaw(rawCodes, 21);
+    if (!tokens.length) return { ok: false, reason: 'invalid_code', failedCode: '' };
+    if (tokens.length > 20) return { ok: false, reason: 'too_many_invites', failedCode: '' };
+    for (const tok of tokens) {
+      if (!/^[a-zA-Z0-9_-]{4,32}$/.test(tok)) {
+        return { ok: false, reason: 'invalid_code', failedCode: tok.slice(0, 32) };
+      }
+    }
+    const skip = skipIncrementSet instanceof Set ? skipIncrementSet : new Set(skipIncrementSet || []);
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const checked = [];
+      for (const code of tokens) {
+        const row = this.db.prepare('SELECT * FROM invite_codes WHERE code = ?').get(code);
+        if (!row || !row.enabled) {
+          this.db.exec('ROLLBACK');
+          return { ok: false, reason: 'invalid_code', failedCode: code };
+        }
+        if (row.expires_at > 0 && row.expires_at < now) {
+          this.db.exec('ROLLBACK');
+          return { ok: false, reason: 'expired_code', failedCode: code };
+        }
+        checked.push(row);
+      }
+      const incStmt = this.db.prepare('UPDATE invite_codes SET used_count = used_count + 1 WHERE code = ?');
+      const actStmt = this.db.prepare('UPDATE invite_codes SET activated_at = ?, expires_at = ? WHERE code = ?');
+      for (const row of checked) {
+        if (!skip.has(row.code)) {
+          incStmt.run(row.code);
+        }
+        // First-entry activation timer: begins ticking immediately upon entering/importing into site
+        if (
+          row.activate_on_first_use &&
+          Number(row.duration_ms || 0) > 0 &&
+          !Number(row.activated_at || 0) &&
+          !Number(row.expires_at || 0)
+        ) {
+          actStmt.run(now, now + Math.round(Number(row.duration_ms)), row.code);
+        }
+      }
+      this.db.exec('COMMIT');
+      const invites = tokens.map((c) => this.getInvite(c)).filter(Boolean);
+      return { ok: true, codes: invites.map((x) => x.code), invites };
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+  }
+
+  hasInviteUnlocked(code, kind, itemId) {
+    const clean = String(code || '').trim();
+    if (!clean) return false;
+    const docKey = `${String(kind)}:${String(itemId)}`;
+    const row = this.db
+      .prepare('SELECT 1 AS ok FROM invite_unlocked_items WHERE invite_code = ? AND doc_key = ?')
+      .get(clean, docKey);
+    return Boolean(row && row.ok);
+  }
+
+  getInviteUnlockedSet(code) {
+    const clean = String(code || '').trim();
+    const out = new Set();
+    if (!clean) return out;
+    const rows = this.db.prepare('SELECT doc_key FROM invite_unlocked_items WHERE invite_code = ?').all(clean);
+    for (const r of rows) if (r && r.doc_key) out.add(r.doc_key);
+    return out;
+  }
+
+  _resolvePoolCodes(rawCodes, now = Date.now()) {
+    const codes = parseInviteCodesInput(rawCodes, 20);
+    if (!codes.length) return { codes: [], activeCodes: [], historyCodes: [], rowsByCode: new Map() };
+    const ph = codes.map(() => '?').join(',');
+    const rows = this.db.prepare(`SELECT * FROM invite_codes WHERE code IN (${ph})`).all(...codes);
+    const rowsByCode = new Map(rows.map((r) => [r.code, r]));
+    const activeCodes = [];
+    const enabledCodes = [];
+    for (const c of codes) {
+      const r = rowsByCode.get(c);
+      if (!r || !r.enabled) continue;
+      enabledCodes.push(r.code);
+      if (!r.expires_at || Number(r.expires_at) >= now) {
+        activeCodes.push(r.code);
+      }
+    }
+    // Preserve purchases made under naturally-expired wallet codes ONLY while at least 1 wallet code is active
+    const historyCodes = activeCodes.length > 0 ? enabledCodes : [];
+    return { codes, activeCodes, historyCodes, rowsByCode };
+  }
+
+  getInvitePoolUnlockedSet(rawCodes) {
+    const out = new Set();
+    const { historyCodes } = this._resolvePoolCodes(rawCodes);
+    if (!historyCodes.length) return out;
+    const ph = historyCodes.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(`SELECT DISTINCT doc_key FROM invite_unlocked_items WHERE invite_code IN (${ph})`)
+      .all(...historyCodes);
+    for (const r of rows) if (r && r.doc_key) out.add(r.doc_key);
+    return out;
+  }
+
+  listInviteUnlockedItems(code, limit = 500) {
+    const clean = String(code || '').trim();
+    if (!clean) return [];
+    const lim = clampInt(limit, 500, 1, 2000);
+    return this.db
+      .prepare(
+        'SELECT doc_key, kind, item_id, title, unlocked_at FROM invite_unlocked_items WHERE invite_code = ? ORDER BY unlocked_at DESC LIMIT ?'
+      )
+      .all(clean, lim);
+  }
+
+  listPoolUnlockedItems(rawCodes, limit = 500) {
+    const { historyCodes } = this._resolvePoolCodes(rawCodes);
+    if (!historyCodes.length) return [];
+    const lim = clampInt(limit, 500, 1, 2000);
+    const ph = historyCodes.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(
+        `SELECT invite_code, doc_key, kind, item_id, title, unlocked_at
+         FROM invite_unlocked_items
+         WHERE invite_code IN (${ph}) AND kind IN ('article', 'post', 'topic')
+         ORDER BY unlocked_at DESC
+         LIMIT ?`
+      )
+      .all(...historyCodes, Math.min(4000, lim * 2));
+    const seen = new Set();
+    const out = [];
+    for (const r of rows) {
+      if (!r || !r.doc_key || seen.has(r.doc_key)) continue;
+      seen.add(r.doc_key);
+      const doc = this.docs.get(r.doc_key);
+      out.push({
+        doc_key: r.doc_key,
+        kind: r.kind,
+        item_id: String(r.item_id),
+        title: String(r.title || (doc && doc.title) || `${r.kind} #${r.item_id}`),
+        subtitle: String((doc && doc.subtitle) || ''),
+        author: String((doc && doc.author) || ''),
+        cover_pic: String((doc && doc.cover_pic) || ''),
+        word_count: Number((doc && doc.word_count) || 0),
+        invite_code: r.invite_code,
+        unlocked_at: Number(r.unlocked_at || 0),
+      });
+      if (out.length >= lim) break;
+    }
+    return out;
+  }
+
+  getInvitePoolStatus(rawCodes, { includeUnlockedKeys = false, maxKeys = 3000 } = {}) {
+    const codes = parseInviteCodesInput(rawCodes, 20);
+    if (!codes.length) return null;
+    const now = Date.now();
+    const invites = [];
+    for (const c of codes) {
+      const inv = this.getInvite(c);
+      if (inv) invites.push(this._buildInviteSelfInfo(inv, now));
+    }
+    if (!invites.length) return null;
+
+    const activeInvites = invites.filter((x) => x.active);
+    const enabledInvites = invites.filter((x) => x.enabled);
+    const metered = activeInvites.length > 0 && activeInvites.every((x) => x.metered);
+    const activeMetered = activeInvites.filter((x) => x.metered);
+    const activeUnmetered = activeInvites.filter((x) => !x.metered);
+    const total = metered ? activeMetered.reduce((s, x) => s + x.total, 0) : 0;
+    const used = metered
+      ? activeMetered.reduce((s, x) => s + x.used, 0)
+      : activeInvites.reduce((s, x) => s + x.used, 0);
+    const remaining = metered ? activeMetered.reduce((s, x) => s + Math.max(0, Number(x.remaining || 0)), 0) : null;
+
+    let expiresAt = 0;
+    const refList = activeInvites.length ? activeInvites : invites;
+    if (refList.some((x) => x.expiresAt === 0)) {
+      expiresAt = 0;
+    } else {
+      expiresAt = Math.max(...refList.map((x) => x.expiresAt));
+    }
+    const remainingMs = expiresAt > 0 ? Math.max(0, expiresAt - now) : null;
+    const remainingDays = remainingMs !== null ? Math.max(0, Number((remainingMs / 86400000).toFixed(2))) : null;
+
+    let unmeteredExpiresAt = 0;
+    let unmeteredRemainingMs = null;
+    if (!metered && activeUnmetered.length > 0) {
+      if (activeUnmetered.some((x) => x.expiresAt === 0)) {
+        unmeteredExpiresAt = 0;
+        unmeteredRemainingMs = null;
+      } else {
+        unmeteredExpiresAt = Math.max(...activeUnmetered.map((x) => x.expiresAt));
+        unmeteredRemainingMs = Math.max(0, unmeteredExpiresAt - now);
+      }
+    }
+
+    let distinctKeys = [];
+    if (activeInvites.length > 0 && enabledInvites.length > 0) {
+      const historyCodes = enabledInvites.map((x) => x.code);
+      const ph = historyCodes.map(() => '?').join(',');
+      const lim = clampInt(maxKeys, 3000, 1, 5000);
+      distinctKeys = this.db
+        .prepare(
+          `SELECT doc_key, MAX(unlocked_at) AS last_at
+           FROM invite_unlocked_items
+           WHERE invite_code IN (${ph})
+           GROUP BY doc_key
+           ORDER BY last_at DESC
+           LIMIT ?`
+        )
+        .all(...historyCodes, lim)
+        .map((r) => r.doc_key);
+    }
+
+    const primaryCode = (activeInvites[0] && activeInvites[0].code) || invites[0].code;
+    const status = {
+      code: primaryCode,
+      codes: invites.map((x) => x.code),
+      active: activeInvites.length > 0,
+      activeCount: activeInvites.length,
+      metered,
+      total,
+      used,
+      remaining,
+      purchasedCount: distinctKeys.length,
+      expiresAt,
+      remainingMs,
+      remainingDays,
+      ...(!metered && activeUnmetered.length > 0 ? { unmeteredExpiresAt, unmeteredRemainingMs } : {}),
+      invites,
+    };
+    if (includeUnlockedKeys) {
+      status.unlockedKeys = distinctKeys;
+    }
+    return status;
+  }
+
+  getInviteQuotaStatus(code, { includeUnlockedKeys = false, maxKeys = 2000 } = {}) {
+    return this.getInvitePoolStatus([code], { includeUnlockedKeys, maxKeys });
+  }
+
+  unlockInviteItemsAcrossPool(rawCodes, items = []) {
+    const codes = parseInviteCodesInput(rawCodes, 20);
+    if (!codes.length) return { ok: false, reason: 'invalid_code' };
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const ph = codes.map(() => '?').join(',');
+      const rows = this.db.prepare(`SELECT * FROM invite_codes WHERE code IN (${ph})`).all(...codes);
+      const rowByCode = new Map(rows.map((r) => [r.code, r]));
+      const activeRows = [];
+      const enabledCodes = [];
+      for (let idx = 0; idx < codes.length; idx++) {
+        const r = rowByCode.get(codes[idx]);
+        if (!r || !r.enabled) continue;
+        enabledCodes.push(r.code);
+        if (!r.expires_at || Number(r.expires_at) >= now) {
+          activeRows.push({ row: r, orderIdx: idx });
+        }
+      }
+      if (!activeRows.length) {
+        this.db.exec('ROLLBACK');
+        return { ok: false, reason: 'invalid_or_expired' };
+      }
+      if (activeRows.some((x) => !x.row.metered_enabled)) {
+        this.db.exec('COMMIT');
+        return {
+          ok: true,
+          metered: false,
+          charged: 0,
+          allocations: [],
+          newlyUnlockedKeys: [],
+          quota: this.getInvitePoolStatus(codes, { includeUnlockedKeys: true }),
+        };
+      }
+
+      // Include unlocked items from naturally-expired bound codes (still enabled) so prior purchases are never double-charged
+      const histPh = enabledCodes.map(() => '?').join(',');
+      const existingRows = this.db
+        .prepare(`SELECT invite_code, doc_key FROM invite_unlocked_items WHERE invite_code IN (${histPh})`)
+        .all(...enabledCodes);
+      const existingSet = new Set();
+      const usedByCode = new Map();
+      for (const er of existingRows) {
+        existingSet.add(er.doc_key);
+        usedByCode.set(er.invite_code, (usedByCode.get(er.invite_code) || 0) + 1);
+      }
+
+      const dedup = new Map();
+      for (const it of Array.isArray(items) ? items : []) {
+        if (!it || !it.kind || !it.id) continue;
+        const docKey = it.docKey || `${it.kind}:${it.id}`;
+        if (it.freeQuote || existingSet.has(docKey) || dedup.has(docKey)) continue;
+        dedup.set(docKey, {
+          docKey,
+          kind: String(it.kind),
+          id: String(it.id),
+          title: String(it.title || '').slice(0, 240),
+        });
+      }
+
+      const toCharge = [...dedup.values()];
+      const candidates = activeRows.map(({ row, orderIdx }) => {
+        const total = Math.max(0, Math.floor(Number(row.post_quota || 0)));
+        const used = usedByCode.get(row.code) || 0;
+        const avail = Math.max(0, total - used);
+        return {
+          code: row.code,
+          expiresAt: Math.max(0, Number(row.expires_at || 0)),
+          orderIdx,
+          total,
+          used,
+          avail,
+        };
+      });
+
+      const poolTotal = candidates.reduce((s, c) => s + c.total, 0);
+      const poolUsed = candidates.reduce((s, c) => s + c.used, 0);
+      const poolRemaining = candidates.reduce((s, c) => s + c.avail, 0);
+
+      if (toCharge.length > poolRemaining) {
+        this.db.exec('ROLLBACK');
+        return {
+          ok: false,
+          reason: 'invite_quota_exceeded',
+          needed: toCharge.length,
+          remaining: poolRemaining,
+          total: poolTotal,
+          used: poolUsed,
+        };
+      }
+
+      // Expiring codes first (soonest expires_at ASC), then permanent codes (expires_at === 0) in import order
+      const spendOrder = candidates
+        .filter((c) => c.avail > 0)
+        .sort((a, b) => {
+          const aExp = a.expiresAt > 0 ? a.expiresAt : Number.MAX_SAFE_INTEGER;
+          const bExp = b.expiresAt > 0 ? b.expiresAt : Number.MAX_SAFE_INTEGER;
+          if (aExp !== bExp) return aExp - bExp;
+          return a.orderIdx - b.orderIdx;
+        });
+
+      const allocations = [];
+      if (toCharge.length > 0) {
+        const ins = this.db.prepare(
+          `INSERT OR IGNORE INTO invite_unlocked_items (invite_code, doc_key, kind, item_id, title, unlocked_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        );
+        const upd = this.db.prepare('UPDATE invite_codes SET unlocked_count = ? WHERE code = ?');
+        let cursor = 0;
+        for (const cand of spendOrder) {
+          if (cursor >= toCharge.length) break;
+          const take = Math.min(cand.avail, toCharge.length - cursor);
+          const slice = toCharge.slice(cursor, cursor + take);
+          cursor += take;
+          for (const it of slice) {
+            ins.run(cand.code, it.docKey, it.kind, it.id, it.title, now);
+          }
+          upd.run(cand.used + slice.length, cand.code);
+          allocations.push({
+            code: cand.code,
+            count: slice.length,
+            keys: slice.map((x) => x.docKey),
+          });
+        }
+      }
+
+      this.db.exec('COMMIT');
+      return {
+        ok: true,
+        metered: true,
+        charged: toCharge.length,
+        allocations,
+        newlyUnlockedKeys: toCharge.map((x) => x.docKey),
+        quota: this.getInvitePoolStatus(codes, { includeUnlockedKeys: true }),
+      };
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+  }
+
+  unlockInviteItems(code, items = []) {
+    return this.unlockInviteItemsAcrossPool([code], items);
+  }
+
+  refundInviteUnlockedItems(rawCodes, docKeys = []) {
+    const codes = parseInviteCodesInput(rawCodes, 20);
+    const keys = [...new Set((Array.isArray(docKeys) ? docKeys : [docKeys]).map((k) => String(k || '').trim()).filter(Boolean))];
+    if (!codes.length || !keys.length) return 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const cPh = codes.map(() => '?').join(',');
+      const kPh = keys.map(() => '?').join(',');
+      const affectedRows = this.db
+        .prepare(`SELECT DISTINCT invite_code FROM invite_unlocked_items WHERE invite_code IN (${cPh}) AND doc_key IN (${kPh})`)
+        .all(...codes, ...keys);
+      const delInfo = this.db
+        .prepare(`DELETE FROM invite_unlocked_items WHERE invite_code IN (${cPh}) AND doc_key IN (${kPh})`)
+        .run(...codes, ...keys);
+      const upd = this.db.prepare(
+        'UPDATE invite_codes SET unlocked_count = (SELECT COUNT(*) FROM invite_unlocked_items WHERE invite_code = ?) WHERE code = ?'
+      );
+      for (const r of affectedRows) {
+        if (r && r.invite_code) upd.run(r.invite_code, r.invite_code);
+      }
+      this.db.exec('COMMIT');
+      return Number(delInfo.changes || 0);
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+  }
+
+  updateUnlockedItemTitle(rawCodes, docKey, title) {
+    const codes = parseInviteCodesInput(rawCodes, 20);
+    const cleanKey = String(docKey || '').trim();
+    const cleanTitle = String(title || '').trim().slice(0, 240);
+    if (!codes.length || !cleanKey || !cleanTitle) return;
+    try {
+      const cPh = codes.map(() => '?').join(',');
+      this.db
+        .prepare(`UPDATE invite_unlocked_items SET title = ? WHERE invite_code IN (${cPh}) AND doc_key = ?`)
+        .run(cleanTitle, ...codes, cleanKey);
+    } catch {}
   }
 
   // ---------- IP Bans ----------
@@ -1959,6 +2913,9 @@ module.exports = {
   Store,
   EXPOSURE_PRESETS,
   DEFAULT_SETTINGS,
+  isFreeShortQuoteObj,
+  parseInviteCodesInput,
+  splitInviteCodesRaw,
   tokenize,
   DB_FILE,
   extractTagsList,

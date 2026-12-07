@@ -102,7 +102,16 @@ function sanitizeError(err) {
   if (code === 403) {
     return { status: 403, body: { error: 'forbidden', message: '当前功能未开放或无权访问' } };
   }
-  if (code === 404 || code === 402 || errCodeStr === 'ENOENT' || /ENOENT|不存在|未取到/.test(msg)) {
+  if (errCodeStr === 'post_locked' || errCodeStr === 'invite_quota_exceeded') {
+    return {
+      status: 402,
+      body: {
+        error: errCodeStr,
+        message: errCodeStr === 'invite_quota_exceeded' ? '浏览额度不足' : '请先购买本帖访问权后查看',
+      },
+    };
+  }
+  if (code === 404 || code === 402 || errCodeStr === 'ENOENT' || /ENOENT|不存在|未取到|下架/.test(msg)) {
     return { status: 404, body: { error: 'not_found', message: '内容不存在或已下线' } };
   }
   if (code === 409 || errCodeStr === 'SQLITE_CONSTRAINT' || /UNIQUE constraint|SQLITE_CONSTRAINT/i.test(msg)) {

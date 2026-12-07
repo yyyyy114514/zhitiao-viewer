@@ -54,8 +54,11 @@ interface Props {
   initialWord?: string;
   activeTarget: ReaderTarget | null;
   isInBasket: (kind: ReaderTarget['kind'], id: string) => boolean;
-  onToggleBasket: (item: { kind: ReaderTarget['kind']; id: string; title: string; subtitle?: string; coverPic?: string }) => void;
+  onToggleBasket: (item: { kind: ReaderTarget['kind']; id: string; title: string; subtitle?: string; coverPic?: string; isQuote?: boolean }) => void;
+  onBatchAddBasket?: (items: Array<{ kind: ReaderTarget['kind']; id: string; title: string; subtitle?: string; coverPic?: string; isQuote?: boolean }>, label?: string) => void;
   onOpenTarget: (t: ReaderTarget) => void;
+  metered?: boolean;
+  unlockedKeys?: Set<string>;
 }
 
 type SearchTab = 'composite' | 'quote' | 'material' | 'fanwen' | 'post' | 'local';
@@ -220,7 +223,10 @@ export const SearchPage: React.FC<Props> = ({
   activeTarget,
   isInBasket,
   onToggleBasket,
+  onBatchAddBasket,
   onOpenTarget,
+  metered = false,
+  unlockedKeys,
 }) => {
   const normGrade = normalizeGrade(grade);
   const [input, setInput] = useState(initialWord);
@@ -599,11 +605,24 @@ export const SearchPage: React.FC<Props> = ({
   }, [results, gradeOnly, normGrade]);
 
   const handleBatchAddAdvToBasket = () => {
-    for (const h of advResults) {
-      if (!isInBasket(h.kind, h.id)) {
-        const cleanTitle = parseZhitiaoTitle(h.title, { coverPic: h.coverPic, wordCount: h.wordCount }).inlineText || h.title;
-        onToggleBasket({ kind: h.kind, id: h.id, title: cleanTitle, subtitle: h.subtitle, coverPic: h.coverPic });
-      }
+    const batchItems = advResults
+      .filter((h) => !isInBasket(h.kind, h.id))
+      .map((h) => {
+        const parsedT = parseZhitiaoTitle(h.title, { coverPic: h.coverPic, wordCount: h.wordCount });
+        return {
+          kind: h.kind,
+          id: h.id,
+          title: parsedT.inlineText || h.title,
+          subtitle: h.subtitle,
+          coverPic: h.coverPic,
+          isQuote: Boolean(h.isQuote || (!h.coverPic && parsedT.isQuote)),
+        };
+      });
+    if (!batchItems.length) return;
+    if (onBatchAddBasket) {
+      onBatchAddBasket(batchItems, '当前检索结果批量加篮');
+    } else {
+      for (const it of batchItems) onToggleBasket(it);
     }
   };
 
@@ -1617,6 +1636,7 @@ export const SearchPage: React.FC<Props> = ({
                         title: parsedT.inlineText || h.title,
                         subtitle: h.subtitle,
                         coverPic: h.coverPic,
+                        isQuote: isQuoteCard,
                       })
                     }
                     className={`bg-white rounded-2xl overflow-hidden border flex flex-col cursor-pointer transition ${
@@ -1649,6 +1669,11 @@ export const SearchPage: React.FC<Props> = ({
                         {h.hasNotes && (
                           <span className="px-1.5 py-0.5 rounded bg-[#FCEAEA] text-[#C3241E] text-[10px] font-bold whitespace-nowrap">
                             注
+                          </span>
+                        )}
+                        {metered && !isQuoteCard && unlockedKeys?.has(`${h.kind}:${h.id}`) && (
+                          <span className="px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-medium whitespace-nowrap">
+                            已解锁
                           </span>
                         )}
                       </div>
@@ -1695,6 +1720,7 @@ export const SearchPage: React.FC<Props> = ({
                                 title: parsedT.inlineText || h.title,
                                 subtitle: h.subtitle,
                                 coverPic: h.coverPic,
+                                isQuote: isQuoteCard,
                               });
                             }}
                             className={`p-1 rounded-full cursor-pointer shrink-0 ${inB ? 'bg-[#1F1E1B] text-[#D3AF66]' : 'bg-[#F2F0EA] text-[#666]'}`}
@@ -1889,13 +1915,14 @@ export const SearchPage: React.FC<Props> = ({
                 const a = item.article || item;
                 if (!a?.id) return null;
                 const parsedTitle = parseZhitiaoTitle(asText(a.title), { coverPic: a.coverPic });
-                const isQuoteCard = !a.coverPic && parsedTitle.isQuote;
+                const isQuoteCard = Boolean(a._freeQuote || (!a.coverPic && parsedTitle.isQuote));
                 const active = activeTarget?.kind === 'article' && activeTarget.id === String(a.id);
                 const inB = isInBasket('article', String(a.id));
+                const isUnlocked = Boolean(metered && !isQuoteCard && (a._unlocked || unlockedKeys?.has(`article:${a.id}`)));
                 return (
                   <div
                     key={`art-${a.id}-${idx}`}
-                    onClick={() => onOpenTarget({ kind: 'article', id: String(a.id), title: parsedTitle.inlineText, subtitle: a.subtitle, coverPic: a.coverPic })}
+                    onClick={() => onOpenTarget({ kind: 'article', id: String(a.id), title: parsedTitle.inlineText, subtitle: a.subtitle, coverPic: a.coverPic, isQuote: isQuoteCard })}
                     className={`bg-white rounded-2xl overflow-hidden border flex flex-col cursor-pointer transition ${
                       active ? 'border-[#C3241E]' : 'border-[#EBE8E0] hover:border-[#D5CFC0]'
                     }`}
@@ -1930,15 +1957,22 @@ export const SearchPage: React.FC<Props> = ({
                       )}
                       {asText(a.author) && !a.coverPic && <p className="text-[11px] text-[#8C887E] mt-2 text-right font-serif-zt">—— {asText(a.author)}</p>}
                       <div className="mt-auto pt-2.5 flex items-center justify-between gap-1.5 text-[11px] text-[#9A968C]">
-                        <span className="px-1.5 py-0.5 rounded bg-[#F4F2EC] text-[#6E6B64] text-[10px] whitespace-nowrap truncate max-w-[88px]">
-                          {asText(a.primaryHomeContentCategory || a.categoryName, '素材')}
-                        </span>
+                        <div className="flex items-center gap-1 min-w-0">
+                          <span className="px-1.5 py-0.5 rounded bg-[#F4F2EC] text-[#6E6B64] text-[10px] whitespace-nowrap truncate max-w-[88px]">
+                            {asText(a.primaryHomeContentCategory || a.categoryName, '素材')}
+                          </span>
+                          {isUnlocked && (
+                            <span className="px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-medium whitespace-nowrap shrink-0">
+                              已解锁
+                            </span>
+                          )}
+                        </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           {a.concernCount ? <span className="whitespace-nowrap">★ {a.concernCount >= 10000 ? (a.concernCount / 10000).toFixed(1) + '万' : a.concernCount}</span> : null}
                           <button
                             onClick={(e) => {
                               e.stopPropagation();
-                              onToggleBasket({ kind: 'article', id: String(a.id), title: parsedTitle.inlineText, subtitle: a.subtitle, coverPic: a.coverPic });
+                              onToggleBasket({ kind: 'article', id: String(a.id), title: parsedTitle.inlineText, subtitle: a.subtitle, coverPic: a.coverPic, isQuote: isQuoteCard });
                             }}
                             className={`p-1 rounded-full cursor-pointer shrink-0 ${inB ? 'bg-[#1F1E1B] text-[#D3AF66]' : 'bg-[#F2F0EA] text-[#666]'}`}
                           >

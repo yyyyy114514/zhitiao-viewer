@@ -17,8 +17,12 @@ import {
   ExternalLink,
   Download,
   HelpCircle,
+  KeyRound,
+  RefreshCw,
+  Clock,
 } from 'lucide-react';
-import type { PaperTheme, ReaderPrefs } from '../../types';
+import type { InviteQuotaInfo, PaperTheme, ReaderPrefs } from '../../types';
+import { formatInviteRemainingTime } from '../gate/InviteQuotaModals';
 import { GRADE_META, type GradeCode } from '../../lib/gradeFilter';
 import {
   CLOUD_FONTS,
@@ -36,6 +40,11 @@ export interface FontNotice {
 interface Props {
   open: boolean;
   prefs: ReaderPrefs;
+  gateMode?: 'open' | 'passcode' | 'invite';
+  inviteQuota?: InviteQuotaInfo | null;
+  quotaRefreshing?: boolean;
+  onRefreshQuota?: () => Promise<void>;
+  onOpenSwitchInvite?: () => void;
   defaultMediaProxy?: boolean;
   basketCount?: number;
   onOpenBasket?: () => void;
@@ -61,6 +70,11 @@ function fmtFontBytes(bytes: number): string {
 export const SiteSettingsModal: React.FC<Props> = ({
   open,
   prefs,
+  gateMode = 'open',
+  inviteQuota = null,
+  quotaRefreshing = false,
+  onRefreshQuota,
+  onOpenSwitchInvite,
   defaultMediaProxy = false,
   basketCount = 0,
   onOpenBasket,
@@ -134,6 +148,178 @@ export const SiteSettingsModal: React.FC<Props> = ({
 
         {/* Settings Sections */}
         <div className="p-5 space-y-5 overflow-y-auto">
+          {/* Section 0: 邀请码与浏览额度（邀请码门禁模式可见，支持多码与自身限制透明查看） */}
+          {gateMode === 'invite' && (
+            <section className="bg-white rounded-2xl p-4 border border-[#EBE8E0] space-y-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-[#4A4842]">
+                  <KeyRound className="w-4 h-4 text-[#C3241E]" />
+                  <span>邀请码与限制详情</span>
+                </div>
+                {inviteQuota && (
+                  <span className="px-2 py-0.5 rounded-full bg-[#FAF9F6] border border-[#E5E1D6] font-mono text-[11px] font-semibold text-[#4A4842]">
+                    {(inviteQuota.invites?.length ?? 0) > 1
+                      ? `已绑定 ${inviteQuota.invites?.length} 个邀请码`
+                      : inviteQuota.code}
+                  </span>
+                )}
+              </div>
+
+              {inviteQuota ? (
+                <div className="space-y-2.5">
+                  {inviteQuota.metered ? (
+                    <div className="rounded-xl bg-[#FBF8F1] border border-[#EFE5CE] p-3.5 space-y-2">
+                      <div className="flex items-baseline justify-between gap-2 flex-wrap">
+                        <span className="text-xs text-[#6E6759] font-medium">
+                          {(inviteQuota.activeCount ?? 1) > 1 ? '合并总剩余可购额度' : '剩余可购帖子额度'}
+                        </span>
+                        <span className="font-mono text-lg font-bold text-[#C3241E]">
+                          {Math.max(0, Number(inviteQuota.remaining ?? 0))}
+                          <span className="text-xs font-normal text-[#8C887E]"> / {inviteQuota.total} 篇</span>
+                        </span>
+                      </div>
+                      {inviteQuota.total > 0 && (
+                        <div className="h-1.5 rounded-full bg-black/8 overflow-hidden">
+                          <div
+                            className={`h-full transition-all ${
+                              Number(inviteQuota.remaining ?? 0) > 0 ? 'bg-[#C3241E]' : 'bg-rose-500'
+                            }`}
+                            style={{
+                              width: `${Math.min(
+                                100,
+                                Math.round((Math.max(0, Number(inviteQuota.remaining ?? 0)) / inviteQuota.total) * 100)
+                              )}%`,
+                            }}
+                          />
+                        </div>
+                      )}
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-[#76736B] flex-wrap">
+                        <span>已购解锁 {inviteQuota.purchasedCount ?? inviteQuota.used} 篇（书房「我购买的」可随时回看）</span>
+                        <span>短金句免费</span>
+                      </div>
+                      {(inviteQuota.activeCount ?? 0) > 1 && (
+                        <p className="text-[10px] text-[#8C887E]">
+                          多码分配规则：优先消耗即将到期的邀请码额度，已购帖子跨码共享不重复扣费。
+                        </p>
+                      )}
+                    </div>
+                  ) : (
+                    (() => {
+                      const hasMixedMetered = Boolean(inviteQuota.invites?.some((x) => x.active && x.metered));
+                      const unmExp =
+                        inviteQuota.unmeteredExpiresAt !== undefined
+                          ? inviteQuota.unmeteredExpiresAt
+                          : inviteQuota.expiresAt;
+                      const unmRem =
+                        inviteQuota.unmeteredRemainingMs !== undefined
+                          ? inviteQuota.unmeteredRemainingMs
+                          : inviteQuota.remainingMs;
+                      const unmTime = formatInviteRemainingTime({ expiresAt: unmExp, remainingMs: unmRem });
+                      return (
+                        <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 px-3.5 py-2.5 space-y-1 text-xs">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span className="text-emerald-800 font-medium">当前有效邀请码含畅读权限，不限篇数浏览</span>
+                            <span className="text-[11px] text-emerald-700 font-medium">
+                              畅读{unmTime.label}
+                            </span>
+                          </div>
+                          {hasMixedMetered && unmExp > 0 && (
+                            <p className="text-[10px] text-emerald-700/80">
+                              畅读权限到期后将自动无缝切换为其余有效计费码的剩余额度。
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })()
+                  )}
+
+                  {/* Per-Invite Self-Limits Breakdown (Remaining Days, Quota, Verification Uses) */}
+                  {Array.isArray(inviteQuota.invites) && inviteQuota.invites.length > 0 && (
+                    <div className="space-y-1.5">
+                      {inviteQuota.invites.map((inv) => {
+                        const tInfo = formatInviteRemainingTime(inv);
+                        const exhausted = inv.active && inv.metered && Number(inv.remaining ?? 0) === 0;
+                        return (
+                          <div
+                            key={inv.code}
+                            className={`rounded-xl px-3 py-2.5 border text-[11px] space-y-1 ${
+                              !inv.active
+                                ? 'bg-rose-50/50 border-rose-200/70'
+                                : 'bg-[#FAF9F6] border-[#EBE8E0]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="font-mono font-bold text-xs text-[#1F1E1B]">{inv.code}</span>
+                                {inv.note && <span className="text-[#8C887E] truncate max-w-[140px]">· {inv.note}</span>}
+                              </div>
+                              <span
+                                className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium ${
+                                  !inv.active
+                                    ? 'bg-rose-100 text-rose-700'
+                                    : exhausted
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : 'bg-emerald-50 text-emerald-700'
+                                }`}
+                              >
+                                {!inv.enabled ? '已停用' : inv.expired ? '已过期' : exhausted ? '额度用尽' : '生效中'}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-x-3 gap-y-1 flex-wrap text-[#5E5B54]">
+                              <span className={`inline-flex items-center gap-1 ${tInfo.expired ? 'text-rose-700 font-medium' : ''}`} title={tInfo.detail}>
+                                <Clock className="w-3 h-3 text-[#9A968C] shrink-0" />
+                                <span>{tInfo.label}</span>
+                              </span>
+                              <span>
+                                {inv.metered
+                                  ? `单码额度：余 ${inv.remaining ?? 0} / ${inv.total} 篇（已购 ${inv.used}）`
+                                  : '单码额度：不限篇数'}
+                              </span>
+                            </div>
+                            {(inv.expiresAt > 0 || inv.pendingActivation) && (
+                              <p className="text-[10px] text-[#9A968C]">{tInfo.detail}</p>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="rounded-xl bg-[#FAF9F6] border border-[#EBE8E0] px-3.5 py-2.5 text-xs text-[#6E6B64]">
+                  当前以管理员免密会话访问（不受邀请码计费限制），如需体验或导入指定邀请码可点击下方按钮。
+                </div>
+              )}
+
+              <div className="flex items-center gap-2 flex-wrap">
+                {onRefreshQuota && (
+                  <button
+                    type="button"
+                    disabled={quotaRefreshing}
+                    onClick={() => onRefreshQuota()}
+                    className="flex-1 min-w-[110px] py-2 px-3 rounded-xl bg-[#F7F6F2] hover:bg-[#EFECE4] border border-[#E5E1D6] text-xs font-medium text-[#1F1E1B] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 transition"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${quotaRefreshing ? 'animate-spin' : ''}`} />
+                    <span>{quotaRefreshing ? '刷新中...' : '刷新状态'}</span>
+                  </button>
+                )}
+                {onOpenSwitchInvite && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenSwitchInvite();
+                    }}
+                    className="flex-1 min-w-[120px] py-2 px-3 rounded-xl bg-[#FCEAEA] hover:bg-[#C3241E] text-[#C3241E] hover:text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>{inviteQuota ? '导入 / 管理邀请码' : '使用邀请码预览'}</span>
+                  </button>
+                )}
+              </div>
+            </section>
+          )}
+
           {/* Section 1: 学段切换 */}
           <section className="space-y-2.5">
             <div className="flex items-center gap-1.5 text-xs font-bold text-[#4A4842]">

@@ -4,12 +4,14 @@ import type {
   ArticleDetail,
   BootstrapConfig,
   ContentKind,
+  InviteQuotaInfo,
   PostDetail,
+  PurchasedPostItem,
   SearchFacetsResponse,
   TopicDetail,
 } from '../types';
 
-// Scrub any legacy Web Storage tokens from earlier versions; browser auth relies exclusively on HttpOnly SameSite=Strict cookies
+// Scrub any legacy Web Storage tokens from earlier versions; browser auth relies exclusively on HttpOnly cookies (SameSite=Lax for visitor gate, SameSite=Strict for admin session)
 try {
   if (typeof localStorage !== 'undefined') localStorage.removeItem('zt_visitor_token');
   if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem('zt_admin_token');
@@ -77,6 +79,11 @@ const GET_CACHE_MAX = 150;
 const DETAIL_TTL_MS = 15 * 60 * 1000;
 const LIST_TTL_MS = 3 * 60 * 1000;
 let lastPrefetchAt = 0;
+let prefetchAccessFilter: ((t: { kind: ContentKind; id: string }) => boolean) | null = null;
+
+export function setPrefetchAccessFilter(fn: ((t: { kind: ContentKind; id: string }) => boolean) | null) {
+  prefetchAccessFilter = fn;
+}
 
 export function clearApiCache() {
   GET_CACHE.clear();
@@ -111,15 +118,76 @@ function requestCached<T>(url: string, ttlMs: number): Promise<T> {
 // ---------- Public Visitor API ----------
 export const api = {
   bootstrap: () => request<BootstrapConfig>('/api/v1/bootstrap'),
-  unlockGate: (code: string, mode: 'passcode' | 'invite') => {
+  unlockGate: (code: string | string[], mode: 'passcode' | 'invite') => {
     clearApiCache();
-    return request<{ ok: boolean; token?: string }>('/api/v1/gate/unlock', {
+    return request<{ ok: boolean; token?: string; expiresAt?: number; inviteQuota?: InviteQuotaInfo | null }>('/api/v1/gate/unlock', {
       method: 'POST',
-      body: JSON.stringify(mode === 'invite' ? { inviteCode: code } : { passcode: code }),
+      body: JSON.stringify(
+        mode === 'invite'
+          ? Array.isArray(code)
+            ? { codes: code }
+            : { inviteCode: code }
+          : { passcode: Array.isArray(code) ? code.join('') : code }
+      ),
+    });
+  },
+  logoutGate: () => {
+    clearApiCache();
+    return request<{ ok: boolean }>('/api/v1/gate/logout', { method: 'POST' });
+  },
+  inviteStatus: () =>
+    request<{ ok: boolean; gateMode: string; mode: string; inviteQuota: InviteQuotaInfo | null }>('/api/v1/invite/status'),
+  importInvites: (codes: string | string[]) => {
+    clearApiCache();
+    return request<{
+      ok: boolean;
+      importedCount: number;
+      alreadyBoundCount?: number;
+      token?: string;
+      expiresAt?: number;
+      inviteQuota: InviteQuotaInfo | null;
+    }>('/api/v1/invite/import', {
+      method: 'POST',
+      body: JSON.stringify(Array.isArray(codes) ? { codes } : { code: codes }),
+    });
+  },
+  removeInvite: (code: string) => {
+    clearApiCache();
+    return request<{
+      ok: boolean;
+      loggedOut: boolean;
+      token?: string;
+      expiresAt?: number;
+      inviteQuota: InviteQuotaInfo | null;
+    }>('/api/v1/invite/remove', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    });
+  },
+  invitePurchased: (limit = 500) =>
+    request<{ ok: boolean; total: number; list: PurchasedPostItem[]; inviteQuota: InviteQuotaInfo | null }>(
+      `/api/v1/invite/purchased?limit=${Math.max(1, Math.min(2000, Math.floor(limit)))}`
+    ),
+  unlockInviteItems: (items: Array<{ kind: ContentKind; id: string; title?: string }>) => {
+    clearApiCache();
+    return request<{
+      ok: boolean;
+      metered: boolean;
+      charged: number;
+      allocations?: Array<{ code: string; count: number; keys: string[] }>;
+      newlyUnlockedKeys?: string[];
+      freeQuoteKeys?: string[];
+      inviteQuota: InviteQuotaInfo | null;
+    }>('/api/v1/invite/unlock', {
+      method: 'POST',
+      body: JSON.stringify({ items }),
     });
   },
 
-  homeInit: () => requestCached<{ daily: any; extracts: any[]; hot: any }>('/api/v1/home-init', LIST_TTL_MS),
+  homeInit: (fresh = false) =>
+    fresh
+      ? request<{ daily: any; extracts: any[]; hot: any }>('/api/v1/home-init?fresh=1')
+      : requestCached<{ daily: any; extracts: any[]; hot: any }>('/api/v1/home-init', LIST_TTL_MS),
   dailyByDate: (date: string) => requestCached<any>(`/api/v1/daily/by-date?date=${encodeURIComponent(date)}`, LIST_TTL_MS),
   dailyStream: (page = 1, size = 12) => requestCached<{ page: number; hasMore: boolean; list: any[] }>(`/api/v1/daily/stream?page=${page}&size=${size}`, LIST_TTL_MS),
 
@@ -163,6 +231,7 @@ export const api = {
 
   prefetchTarget: (t: { kind: 'article' | 'post' | 'topic'; id: string }) => {
     if (!t?.id) return;
+    if (prefetchAccessFilter && !prefetchAccessFilter(t)) return;
     const url =
       t.kind === 'article'
         ? `/api/v1/article/${encodeURIComponent(t.id)}`
@@ -183,6 +252,7 @@ export const api = {
     const now = Date.now();
     for (const t of items) {
       if (!t?.id) continue;
+      if (prefetchAccessFilter && !prefetchAccessFilter(t)) continue;
       const url =
         t.kind === 'article'
           ? `/api/v1/article/${encodeURIComponent(t.id)}`
@@ -281,6 +351,16 @@ export const adminApi = {
   listInvites: () => request<{ list: any[] }>('/api/admin/invites', { isAdmin: true }),
   createInvite: (payload: any) =>
     request<any>('/api/admin/invites', { method: 'POST', body: JSON.stringify(payload), isAdmin: true }),
+  updateInvite: (code: string, patch: any) =>
+    request<{ ok: boolean; invite: any }>(`/api/admin/invites/${encodeURIComponent(code)}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+      isAdmin: true,
+    }),
+  getInviteUnlocked: (code: string) =>
+    request<{ ok: boolean; invite: any; list: any[] }>(`/api/admin/invites/${encodeURIComponent(code)}/unlocked`, {
+      isAdmin: true,
+    }),
   deleteInvite: (code: string) =>
     request<any>(`/api/admin/invites/${encodeURIComponent(code)}`, { method: 'DELETE', isAdmin: true }),
 

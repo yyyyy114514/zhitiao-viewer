@@ -17,7 +17,8 @@ function md5(s) {
 function aesCbcEncrypt(plain) {
   const c = crypto.createCipheriv('aes-256-cbc', Buffer.from(NATIVE_KEY, 'utf8'), Buffer.from(NATIVE_IV, 'utf8'));
   c.setAutoPadding(true);
-  return Buffer.concat([c.update(Buffer.from(plain, 'utf8')), c.final()]).toString('base64');
+  const b64 = Buffer.concat([c.update(Buffer.from(plain, 'utf8')), c.final()]).toString('base64');
+  return b64.replace(/.{1,76}/g, '$&\n');
 }
 
 function aesCbcDecrypt(b64) {
@@ -68,6 +69,9 @@ class NativeClient {
   _headers(reqPath, ts, sign, extra) {
     const h = {
       platform: 'android',
+    };
+    if (this.token) h.token = this.token;
+    Object.assign(h, {
       userid: String(this.userid),
       manufactures: this.manufactures,
       phonetype: this.phonetype,
@@ -81,9 +85,7 @@ class NativeClient {
       timestamp: String(ts),
       'accept-encoding': 'gzip',
       'user-agent': 'okhttp/4.12.0',
-      accept: 'application/json, text/plain, */*',
-    };
-    if (this.token) h.token = this.token;
+    });
     return Object.assign(h, extra || {});
   }
 

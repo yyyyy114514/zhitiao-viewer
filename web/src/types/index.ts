@@ -21,6 +21,58 @@ export interface ExposureMap {
   ai_tools: boolean;
 }
 
+export interface InviteCodeSelfInfo {
+  code: string;
+  note: string;
+  active: boolean;
+  enabled: boolean;
+  expired: boolean;
+  createdAt: number;
+  expiresAt: number;
+  activateOnFirstUse?: boolean;
+  durationMs?: number;
+  activatedAt?: number;
+  pendingActivation?: boolean;
+  remainingMs: number | null;
+  remainingDays: number | null;
+  metered: boolean;
+  total: number;
+  used: number;
+  remaining: number | null;
+}
+
+export interface PurchasedPostItem {
+  doc_key: string;
+  kind: ContentKind;
+  item_id: string;
+  title: string;
+  subtitle?: string;
+  author?: string;
+  cover_pic?: string;
+  word_count?: number;
+  invite_code: string;
+  unlocked_at: number;
+}
+
+export interface InviteQuotaInfo {
+  code: string;
+  codes?: string[];
+  active: boolean;
+  activeCount?: number;
+  metered: boolean;
+  total: number;
+  used: number;
+  remaining: number | null;
+  purchasedCount?: number;
+  expiresAt: number;
+  remainingMs?: number | null;
+  remainingDays?: number | null;
+  unmeteredExpiresAt?: number;
+  unmeteredRemainingMs?: number | null;
+  invites?: InviteCodeSelfInfo[];
+  unlockedKeys?: string[];
+}
+
 export interface BootstrapConfig {
   gateMode: 'open' | 'passcode' | 'invite';
   unlocked: boolean;
@@ -32,6 +84,7 @@ export interface BootstrapConfig {
   exposure: ExposureMap;
   archiveTotal?: number;
   accountConfigured?: boolean;
+  inviteQuota?: InviteQuotaInfo | null;
   localAdminEntry?: string;
 }
 
@@ -41,6 +94,7 @@ export interface ReaderTarget {
   title?: string;
   subtitle?: string;
   coverPic?: string;
+  isQuote?: boolean;
 }
 
 export interface ArticleDetail {
@@ -105,6 +159,7 @@ export interface BasketItem {
   title: string;
   subtitle?: string;
   coverPic?: string;
+  isQuote?: boolean;
   addedAt: number;
 }
 
@@ -123,6 +178,7 @@ export interface HistoryItem {
   title: string;
   subtitle?: string;
   coverPic?: string;
+  isQuote?: boolean;
   viewedAt: number;
 }
 

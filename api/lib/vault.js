@@ -195,7 +195,7 @@ class Vault {
         port: Number(process.env.PORT || legacyCfg.port || 8787),
         token: '',
         encryptUserId: '',
-        visitorId: generateVisitorId(),
+        visitorId: '',
         version: legacyCfg.version || '6.4.9',
         specialVersion: legacyCfg.specialVersion || '0x26040940',
         base: legacyCfg.base || 'https://zwzt-h5.zuowenzhitiao.com',
@@ -269,7 +269,7 @@ class Vault {
     if (!data.adminPath) { data.adminPath = '/_zt_admin_' + crypto.randomBytes(4).toString('hex'); changed = true; }
     if (!data.adminAccessMode) { data.adminAccessMode = 'public_stealth'; changed = true; }
     if (!data.visitorPasscode) { data.visitorPasscode = randomAlphaNum(8); changed = true; }
-    if (!data.visitorId) { data.visitorId = generateVisitorId(); changed = true; }
+    if (data.visitorId === undefined) { data.visitorId = ''; changed = true; }
     if (!data.specialVersion) { data.specialVersion = DEFAULT_DEVICE_PROFILE.specialVersion; changed = true; }
     if (!data.deviceProfile || typeof data.deviceProfile !== 'object') {
       const picked = pickDevicePreset();

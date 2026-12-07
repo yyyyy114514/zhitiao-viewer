@@ -46,6 +46,13 @@ interface Props {
   openTrigger?: number;
   forceShowBall?: boolean;
   forceBallPeek?: boolean;
+  metered?: boolean;
+  isItemUnlockedOrFree?: (item: { kind: BasketItem['kind']; id: string; title?: string; coverPic?: string; isQuote?: boolean }) => boolean;
+  onRequireBatchUnlock?: (
+    items: BasketItem[],
+    title: string,
+    onReady: (allowedItems: BasketItem[]) => void
+  ) => void;
 }
 
 const BALL_SIZE = 50;
@@ -82,6 +89,9 @@ export const FloatingBasketDrawer: React.FC<Props> = ({
   openTrigger,
   forceShowBall = false,
   forceBallPeek = false,
+  metered = false,
+  isItemUnlockedOrFree,
+  onRequireBatchUnlock,
 }) => {
   const [open, setOpen] = useState(false);
   const [drawerStage, setDrawerStage] = useState<'closed' | 'entering' | 'open' | 'closing'>('closed');
@@ -321,18 +331,18 @@ export const FloatingBasketDrawer: React.FC<Props> = ({
   }, [externalBundleReq, busy]);
 
   // Bounded 4-way concurrent fetch preserving exact basket order and tracking failures
-  const fetchAllBasketEntries = async (): Promise<{ entries: ExportEntry[]; failedItems: Array<{ title: string; reason: string }> }> => {
-    const ordered: Array<ExportEntry | null> = new Array(basket.length).fill(null);
+  const fetchAllBasketEntries = async (sourceItems: BasketItem[] = basket): Promise<{ entries: ExportEntry[]; failedItems: Array<{ title: string; reason: string }> }> => {
+    const ordered: Array<ExportEntry | null> = new Array(sourceItems.length).fill(null);
     const failedItems: Array<{ title: string; reason: string }> = [];
     let cursor = 0;
     let done = 0;
-    const total = basket.length;
+    const total = sourceItems.length;
     setStatusMsg(`正在并发加载正文 (0/${total})...`);
     const workers = Array.from({ length: Math.min(4, total) }, async () => {
       while (true) {
         const idx = cursor++;
         if (idx >= total) break;
-        const it = basket[idx];
+        const it = sourceItems[idx];
         try {
           if (it.kind === 'post') ordered[idx] = { kind: 'post', data: await api.post(it.id) };
           else if (it.kind === 'topic') ordered[idx] = { kind: 'topic', data: await api.topic(it.id) };
@@ -355,8 +365,21 @@ export const FloatingBasketDrawer: React.FC<Props> = ({
     return { entries, failedItems };
   };
 
-  const handleClientAnthology = async (fmt: 'md' | 'html' | 'txt' | 'pdf') => {
-    if (!basket.length || busy) return;
+  const guardBasketExport = (label: string, proceed: (allowedItems: BasketItem[]) => void) => {
+    if (!metered || !isItemUnlockedOrFree || !onRequireBatchUnlock) {
+      proceed(basket);
+      return;
+    }
+    const locked = basket.filter((b) => !isItemUnlockedOrFree(b));
+    if (locked.length === 0) {
+      proceed(basket);
+      return;
+    }
+    onRequireBatchUnlock(basket, label, proceed);
+  };
+
+  const runClientAnthology = async (fmt: 'md' | 'html' | 'txt' | 'pdf', sourceItems: BasketItem[]) => {
+    if (!sourceItems.length || busy) return;
     setBusy(true);
 
     let preWin: Window | null = null;
@@ -374,7 +397,7 @@ export const FloatingBasketDrawer: React.FC<Props> = ({
     }
 
     try {
-      const { entries, failedItems } = await fetchAllBasketEntries();
+      const { entries, failedItems } = await fetchAllBasketEntries(sourceItems);
       if (!entries.length) {
         if (preWin && !preWin.closed) preWin.close();
         flashStatusMsg(`未能加载到可导出的正文（共 ${failedItems.length} 篇失败）`, 4500);
@@ -412,6 +435,13 @@ export const FloatingBasketDrawer: React.FC<Props> = ({
     }
   };
 
+  const handleClientAnthology = (fmt: 'md' | 'html' | 'txt' | 'pdf') => {
+    if (!basket.length || busy) return;
+    guardBasketExport(`下载篮合辑导出 (${fmt.toUpperCase()})`, (allowed) => {
+      void runClientAnthology(fmt, allowed);
+    });
+  };
+
   const selectedFormats: BasketFormat[] =
     prefs.basketFormats && prefs.basketFormats.length > 0 ? prefs.basketFormats : ['pdf', 'md', 'html'];
 
@@ -424,60 +454,66 @@ export const FloatingBasketDrawer: React.FC<Props> = ({
 
   const handleLocalBundle = (output: 'zip' | 'pdf') => {
     if (!basket.length || busy) return;
-    executeClientBundle({
-      scope: 'basket',
-      output,
-      title: output === 'pdf' ? '纸条精选合辑' : '纸条下载篮',
-      items: basket.map((b) => ({ kind: b.kind, id: b.id })),
-      formats: output === 'pdf' ? ['pdf'] : selectedFormats,
-      includeImages,
-      fontId: prefs.fontFamily,
+    guardBasketExport(output === 'pdf' ? '下载篮合并 PDF' : '下载篮多格式打包', (allowed) => {
+      if (!allowed.length) return;
+      executeClientBundle({
+        scope: 'basket',
+        output,
+        title: output === 'pdf' ? '纸条精选合辑' : '纸条下载篮',
+        items: allowed.map((b) => ({ kind: b.kind, id: b.id })),
+        formats: output === 'pdf' ? ['pdf'] : selectedFormats,
+        includeImages,
+        fontId: prefs.fontFamily,
+      });
     });
   };
 
-  const handleOnlyAudio = async () => {
+  const handleOnlyAudio = () => {
     if (!basket.length || busy) return;
-    if (basket.length === 1 && basket[0].kind === 'article') {
-      const it = basket[0];
-      setBusy(true);
-      setBundleErr('');
-      setLastResult(null);
-      setStatusMsg('正在检测官方听书原声 MP3...');
-      try {
-        const info = await api.articleAudio(it.id);
-        if (!info?.available || !info.url) {
-          setStatusMsg('该文章暂无官方真人精读 MP3 音频');
-          return;
+    guardBasketExport('下载篮听书 MP3', async (allowed) => {
+      if (!allowed.length) return;
+      if (allowed.length === 1 && allowed[0].kind === 'article') {
+        const it = allowed[0];
+        setBusy(true);
+        setBundleErr('');
+        setLastResult(null);
+        setStatusMsg('正在检测官方听书原声 MP3...');
+        try {
+          const info = await api.articleAudio(it.id);
+          if (!info?.available || !info.url) {
+            setStatusMsg('该文章暂无官方真人精读 MP3 音频');
+            return;
+          }
+          let lastTs = 0;
+          const { blob } = await fetchClientAudioBytes(info.url, {
+            onProgress: (loaded, total) => {
+              const now = Date.now();
+              if (now - lastTs < 300) return;
+              lastTs = now;
+              const mb = (loaded / 1048576).toFixed(1);
+              const totStr = total > 0 ? ` / ${(total / 1048576).toFixed(1)} MB` : ' MB';
+              setStatusMsg(`正在本地接收听书 MP3 (${mb}${totStr})...`);
+            },
+          });
+          const cleanTitle = formatZhitiaoInlineTitle(it.title) || it.title;
+          triggerDownload(blob, saveFilename(cleanTitle, 'mp3'), 'audio/mpeg');
+          flashStatusMsg(`听书 MP3 下载完成 (${(blob.size / 1048576).toFixed(1)} MB)`, 3000);
+        } catch (e: any) {
+          setStatusMsg(e?.message || '听书音频下载失败，请重试');
+        } finally {
+          setBusy(false);
         }
-        let lastTs = 0;
-        const { blob } = await fetchClientAudioBytes(info.url, {
-          onProgress: (loaded, total) => {
-            const now = Date.now();
-            if (now - lastTs < 300) return;
-            lastTs = now;
-            const mb = (loaded / 1048576).toFixed(1);
-            const totStr = total > 0 ? ` / ${(total / 1048576).toFixed(1)} MB` : ' MB';
-            setStatusMsg(`正在本地接收听书 MP3 (${mb}${totStr})...`);
-          },
-        });
-        const cleanTitle = formatZhitiaoInlineTitle(it.title) || it.title;
-        triggerDownload(blob, saveFilename(cleanTitle, 'mp3'), 'audio/mpeg');
-        flashStatusMsg(`听书 MP3 下载完成 (${(blob.size / 1048576).toFixed(1)} MB)`, 3000);
-      } catch (e: any) {
-        setStatusMsg(e?.message || '听书音频下载失败，请重试');
-      } finally {
-        setBusy(false);
+        return;
       }
-      return;
-    }
-    executeClientBundle({
-      scope: 'basket',
-      output: 'zip',
-      title: '纸条听书音频合辑',
-      items: basket.map((b) => ({ kind: b.kind, id: b.id })),
-      formats: ['mp3'],
-      includeImages: false,
-      fontId: prefs.fontFamily,
+      executeClientBundle({
+        scope: 'basket',
+        output: 'zip',
+        title: '纸条听书音频合辑',
+        items: allowed.map((b) => ({ kind: b.kind, id: b.id })),
+        formats: ['mp3'],
+        includeImages: false,
+        fontId: prefs.fontFamily,
+      });
     });
   };
 

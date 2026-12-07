@@ -38,11 +38,11 @@ const ANDROID_TLS_OPTS = {
 
 // Mainstream domestic Android 14 device presets (zero emulator Build IDs)
 const ANDROID_DEVICE_PRESETS = [
-  { label: '小米 14', manufactures: 'Xiaomi', phonetype: '23127PN0CC', systemVersion: '14', buildId: 'UKQ1.230804.001', chromeMajor: '126', chromeFull: '126.0.6478.122', channel: 'xiaomi' },
-  { label: '荣耀 100', manufactures: 'HONOR', phonetype: 'MAA-AN00', systemVersion: '14', buildId: 'HONORMAA-AN00', chromeMajor: '124', chromeFull: '124.0.6367.179', channel: 'huawei' },
-  { label: 'vivo S18', manufactures: 'vivo', phonetype: 'V2302A', systemVersion: '14', buildId: 'UP1A.231005.007', chromeMajor: '125', chromeFull: '125.0.6422.165', channel: 'vivo' },
-  { label: 'OPPO Reno11', manufactures: 'OPPO', phonetype: 'PJH110', systemVersion: '14', buildId: 'UP1A.231005.007', chromeMajor: '124', chromeFull: '124.0.6367.179', channel: 'oppo' },
-  { label: 'Redmi K70', manufactures: 'Xiaomi', phonetype: '23113RKC6C', systemVersion: '14', buildId: 'UKQ1.230804.001', chromeMajor: '126', chromeFull: '126.0.6478.122', channel: 'xiaomi' },
+  { label: '小米 14', manufactures: 'Xiaomi-Xiaomi', phonetype: '23127PN0CC', systemVersion: '14', buildId: 'UKQ1.230804.001', chromeMajor: '126', chromeFull: '126.0.6478.122', channel: 'xiaomi' },
+  { label: '荣耀 100', manufactures: 'HONOR-HONOR', phonetype: 'MAA-AN00', systemVersion: '14', buildId: 'HONORMAA-AN00', chromeMajor: '124', chromeFull: '124.0.6367.179', channel: 'honor' },
+  { label: 'vivo S18', manufactures: 'vivo-vivo', phonetype: 'V2302A', systemVersion: '14', buildId: 'UP1A.231005.007', chromeMajor: '125', chromeFull: '125.0.6422.165', channel: 'vivo' },
+  { label: 'OPPO Reno11', manufactures: 'OPPO-OPPO', phonetype: 'PJH110', systemVersion: '14', buildId: 'UP1A.231005.007', chromeMajor: '124', chromeFull: '124.0.6367.179', channel: 'oppo' },
+  { label: 'Redmi K70', manufactures: 'Xiaomi-Xiaomi', phonetype: '23113RKC6C', systemVersion: '14', buildId: 'UKQ1.230804.001', chromeMajor: '126', chromeFull: '126.0.6478.122', channel: 'xiaomi' },
 ];
 
 function pickDevicePreset(seed) {
@@ -484,24 +484,19 @@ function buildAndroidWebViewUA(profile = {}) {
   return `Mozilla/5.0 (Linux; Android ${meta.systemVersion}; ${meta.phonetype} Build/${meta.buildId}; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/${meta.chromeFull} Mobile Safari/537.36`;
 }
 
-function buildWebViewClientHints(profile = {}) {
-  const meta = resolveDeviceMeta(profile);
-  return {
-    'sec-ch-ua': `"Not/A)Brand";v="8", "Chromium";v="${meta.chromeMajor}", "Android WebView";v="${meta.chromeMajor}"`,
-    'sec-ch-ua-mobile': '?1',
-    'sec-ch-ua-platform': '"Android"',
-  };
+function buildWebViewClientHints() {
+  return {};
 }
 
 function inferH5RefererPath(reqPath) {
   const p = String(reqPath || '');
-  if (/\/(seminar|collection)\//i.test(p)) return '/web/collection';
-  if (/\/monthly\//i.test(p)) return '/web/monthly';
-  if (/\/easyTopic\//i.test(p)) return '/web/topicDetail';
-  if (/\/paragraph\//i.test(p)) return '/web/postDetail';
-  if (/\/(learningGuide|plan)\//i.test(p)) return '/web/plan';
-  if (/\/(dailyRecommend|dailyExtracts)\//i.test(p)) return '/web/daily';
-  if (/\/search/i.test(p)) return '/web/search';
+  if (/\/article\/web\/short\//i.test(p)) return '/share/short.html';
+  if (/\/(longApi\/content\/article|content\/article\/(?:content|oss))\//i.test(p)) return '/web/longPaper';
+  if (/\/(seminar|collection)\//i.test(p)) return '/web/collectionDetails';
+  if (/\/monthly\//i.test(p)) return '/web/monthlyPaper';
+  if (/\/(easyTopic|realQuestion)/i.test(p)) return '/web/real';
+  if (/\/(paragraph|comment)\//i.test(p)) return '/web/workDetails';
+  if (/\/(learningGuide|stagePlan|plan)\//i.test(p)) return '/web/plan/list';
   return '/';
 }
 
@@ -576,7 +571,7 @@ class ZhitiaoClient {
     if (this.specialVersion) parts.push(`zwzt_specialVersion=${this.specialVersion}`);
     if (this.encryptUserId) parts.push(`zwzt_code=${this.encryptUserId}`);
     if (this.token) parts.push(`zwzt_token=${this.token}`);
-    if (this.visitorId) parts.push(`zwzt_visitor_code=${this.visitorId}`);
+    if (!this.encryptUserId && this.visitorId) parts.push(`zwzt_visitor_code=${this.visitorId}`);
     return parts.join('; ');
   }
 
@@ -593,34 +588,35 @@ class ZhitiaoClient {
 
     let url = this.base + reqPath;
     const effectiveReferer = refererPath || inferH5RefererPath(reqPath);
-    const ch = buildWebViewClientHints(this.deviceProfile);
     const headers = {
-      ...ch,
-      Accept: 'application/json, text/plain, */*',
-      'User-Agent': buildAndroidWebViewUA(this.deviceProfile),
-      'x-requested-with': 'zwzt.fangqiu.edu.com.zwzt',
-      'Sec-Fetch-Site': 'same-origin',
-      'Sec-Fetch-Mode': 'cors',
-      'Sec-Fetch-Dest': 'empty',
-      Referer: this.base + effectiveReferer,
-      'Accept-Encoding': 'gzip, deflate, br',
-      'Accept-Language': 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7',
       identity: this.identity,
+      'User-Agent': buildAndroidWebViewUA(this.deviceProfile),
+      encryptuserid: effUid,
+      Accept: 'application/json, text/plain, */*',
+      'Cache-Control': 'no-cache',
       timestamp: String(Date.now()),
-      sign,
       note_version: this.version,
-      cookie: this.cookie(),
+      sign,
     };
-    if (method !== 'GET') headers.Origin = this.base;
     if (this.specialVersion) headers.version = this.specialVersion;
-    headers.encryptuserid = effUid;
     if (this.token) headers.token = this.token;
-    if (this.visitorId) headers.encryptvisitoruserid = this.visitorId;
+    if (!this.encryptUserId && this.visitorId) headers.encryptvisitoruserid = this.visitorId;
+    headers['x-requested-with'] = 'zwzt.fangqiu.edu.com.zwzt';
+    headers['Sec-Fetch-Site'] = 'same-origin';
+    headers['Sec-Fetch-Mode'] = 'cors';
+    headers['Sec-Fetch-Dest'] = 'empty';
+    if (method !== 'GET') headers.Origin = this.base;
+    headers.Referer = this.base + effectiveReferer;
+    headers['Accept-Encoding'] = 'gzip, deflate';
+    headers['Accept-Language'] = 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7';
+    headers.cookie = this.cookie();
     Object.assign(headers, extraHeaders);
 
     let bodyBuf = null;
     if (method === 'GET') {
-      if (encryptData) url += (url.includes('?') ? '&' : '?') + 'encryptData=' + encodeURIComponent(encryptData);
+      if (encryptData) {
+        url += (url.includes('?') ? '&' : '?') + 'encryptData=' + encodeURIComponent(encodeURIComponent(encryptData));
+      }
     } else {
       headers['content-type'] = 'application/x-www-form-urlencoded';
       bodyBuf = Buffer.from('encryptData=' + encodeURIComponent(encryptData), 'utf8');

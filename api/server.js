@@ -18,13 +18,16 @@ const { createAuth } = require('./lib/auth');
 const {
   Store,
   EXPOSURE_PRESETS,
+  isFreeShortQuoteObj,
+  parseInviteCodesInput,
+  splitInviteCodesRaw,
   extractTagsList,
   normalizeAdvancedSpec,
   evaluateAdvancedFilter,
   sortSearchHits,
 } = require('./lib/store');
 const { sanitizePublicData, sanitizeError, isAllowedMediaUrl, isAllowedAudioUrl, normalizeZhitiaoHttps } = require('./lib/sanitizer');
-const { SecurityGuard, getClientIp, isGenuineLocalhost } = require('./lib/security');
+const { SecurityGuard, getClientIp, isGenuineLocalhost, parseCookies } = require('./lib/security');
 const {
   htmlToText,
   stripEssayAnnotations,
@@ -81,7 +84,7 @@ const nativeClient = new NativeClient({
   token: vState.token,
   noteVersion: vState.version,
   version: vState.specialVersion || dp.specialVersion || '0x26040940',
-  manufactures: dp.manufactures || 'Xiaomi',
+  manufactures: dp.manufactures || 'Xiaomi-Xiaomi',
   phonetype: dp.phonetype || '23127PN0CC',
   systemVersion: dp.systemVersion || '14',
   channel: dp.channel || 'xiaomi',
@@ -563,18 +566,27 @@ function resolveNumericId(idOrEncoded) {
 function isCacheableFeedPayload(val) {
   if (val === null || val === undefined) return false;
   if (Array.isArray(val)) return val.length > 0;
-  if (typeof val === 'object' && Array.isArray(val.list) && val.list.length === 0) return false;
+  if (typeof val === 'object') {
+    if (Array.isArray(val.list) && val.list.length === 0) return false;
+    if (
+      val.source === 'calendar' &&
+      !val.themeArticle &&
+      (!Array.isArray(val.hotArticleList) || val.hotArticleList.length === 0)
+    ) {
+      return false;
+    }
+  }
   return true;
 }
 
-async function getFeedWithCache(cacheKey, fetcher, { ttlSec, offlineOnly } = {}) {
+async function getFeedWithCache(cacheKey, fetcher, { ttlSec, offlineOnly, forceSyncRefresh = false } = {}) {
   const settings = store.getSettings();
   const isOffline = offlineOnly !== undefined ? offlineOnly : Boolean(settings.offlineOnly);
   const ttl = Math.max(Number(ttlSec || settings.cacheTtlSec || 1800), 600);
 
   // True Stale-While-Revalidate (SWR): serve warm/stale SQLite cache in <2ms and refresh silently in background!
   const hit = store.getFeedCache(cacheKey, true);
-  if (hit.hit && isCacheableFeedPayload(hit.data)) {
+  if (hit.hit && isCacheableFeedPayload(hit.data) && (!forceSyncRefresh || isOffline)) {
     if (hit.stale && !isOffline) {
       coalesce('swr:' + cacheKey, async () => {
         const fresh = await fetcher();
@@ -593,12 +605,43 @@ async function getFeedWithCache(cacheKey, fetcher, { ttlSec, offlineOnly } = {})
     throw err;
   }
 
-  const fresh = await coalesce('feed:' + cacheKey, fetcher);
-  const clean = sanitizePublicData(fresh, ownerUid(), ownerSalt());
-  if (isCacheableFeedPayload(fresh)) {
-    store.setFeedCache(cacheKey, clean, ttl);
+  try {
+    const fresh = await coalesce('feed:' + cacheKey, fetcher);
+    const clean = sanitizePublicData(fresh, ownerUid(), ownerSalt());
+    if (isCacheableFeedPayload(fresh)) {
+      store.setFeedCache(cacheKey, clean, ttl);
+    }
+    return store.filterBlacklisted(clean);
+  } catch (err) {
+    if (hit.hit && isCacheableFeedPayload(hit.data)) {
+      return sanitizeOut(hit.data);
+    }
+    throw err;
   }
-  return store.filterBlacklisted(clean);
+}
+
+function getLatestDailyScheduleDateStr(dailyObj) {
+  if (!dailyObj || !Array.isArray(dailyObj.scheduleList) || !dailyObj.scheduleList.length) return '';
+  let latest = '';
+  for (const d of dailyObj.scheduleList) {
+    const ds = d && d.scheduleDate ? toChinaDateStr(d.scheduleDate) : '';
+    if (ds && ds > latest) latest = ds;
+  }
+  return latest;
+}
+
+function computeDailySyncRefresh(wantFresh = false) {
+  const todayCn = toChinaDateStr(Date.now());
+  const dHit = store.getFeedCache('daily', true);
+  const latestDs = dHit.hit ? getLatestDailyScheduleDateStr(dHit.data) : '';
+  const ageMs = Date.now() - Number(dHit.updatedAt || 0);
+  const isCrossDayOld = Boolean(latestDs && latestDs < todayCn);
+  const forceSync = Boolean(
+    !dHit.hit ||
+      (isCrossDayOld && ageMs > 45_000) ||
+      (wantFresh && (dHit.stale || isCrossDayOld || ageMs > 15_000))
+  );
+  return { todayCn, latestDs, isCrossDayOld, forceSync };
 }
 
 function normalizeArticle(raw, encodedId) {
@@ -729,7 +772,7 @@ async function getArticle(idOrEncoded, { forceRefresh = false, offlineOnly } = {
         const sRaw = await auth.callUpstreamH5('/api/content/article/web/short/detail', {
           method: 'GET',
           params: { articleId: encoded },
-          refererPath: `/web/shortPaper?articleId=${encodeURIComponent(encoded)}`,
+          refererPath: `/share/short.html?articleId=${encodeURIComponent(encoded)}`,
           priority: true,
           retries: 1,
         });
@@ -1576,8 +1619,307 @@ function sendJson(req, res, code, obj, extraHeaders = {}) {
 function isPublicCorsRoute(req) {
   const rawPath = String((req && req.url) || '').split('?')[0];
   if (!rawPath.startsWith('/api/v1/')) return false;
-  if (rawPath.startsWith('/api/v1/self/') || rawPath.startsWith('/api/v1/gate/')) return false;
+  if (rawPath.startsWith('/api/v1/self/') || rawPath.startsWith('/api/v1/gate/') || rawPath.startsWith('/api/v1/invite/')) return false;
   return true;
+}
+
+// ---------- Per-Invite Metered Browsing Helpers (Authoritative Server-Side Enforcement) ----------
+const knownSentenceIds = new Set();
+const knownQuoteCandidateIds = new Set();
+
+function rememberBoundedId(set, rawId, maxSize = 2000) {
+  if (rawId === undefined || rawId === null || rawId === '') return;
+  const id = resolveNumericId(String(rawId)).numeric;
+  if (!id || set.has(id)) return;
+  if (set.size >= maxSize) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+  set.add(id);
+}
+
+function hydrateDailySentenceIdsFromCache() {
+  try {
+    const dHit = store.getFeedCache('daily', true);
+    if (dHit && dHit.hit && dHit.data) {
+      if (dHit.data.sentenceArticle && dHit.data.sentenceArticle.id) {
+        rememberBoundedId(knownSentenceIds, dHit.data.sentenceArticle.id);
+      }
+      if (Array.isArray(dHit.data.scheduleList)) {
+        for (const day of dHit.data.scheduleList) {
+          if (day && day.sentenceArticle && day.sentenceArticle.id) {
+            rememberBoundedId(knownSentenceIds, day.sentenceArticle.id);
+          }
+        }
+      }
+    }
+    const exHit = store.getFeedCache('daily:extracts', true);
+    if (exHit && exHit.hit && Array.isArray(exHit.data)) {
+      for (const ex of exHit.data) {
+        const inner = ex && typeof ex.content === 'object' && ex.content !== null ? ex.content : ex;
+        if (!inner) continue;
+        const targetId = inner.targetId || (ex && ex.articleId);
+        if (targetId && Number(inner.targetType) === 3 && !inner.coverPic) {
+          rememberBoundedId(knownSentenceIds, targetId);
+        }
+      }
+    }
+  } catch {}
+}
+
+function canonicalizeContentTarget(kind, rawId) {
+  const k = String(kind || '').trim().toLowerCase();
+  if (k !== 'article' && k !== 'post' && k !== 'topic' && k !== 'flashcard') return null;
+  const raw = String(rawId || '').trim();
+  if (!raw) return null;
+  const id = k === 'post' ? raw : k === 'flashcard' ? (/^\d+$/.test(raw) ? raw : '') : resolveNumericId(raw).numeric;
+  if (!/^[A-Za-z0-9_-]{1,48}$/.test(id)) return null;
+  return { kind: k, id, docKey: `${k}:${id}` };
+}
+
+function extractVisitorTokenFromReq(req) {
+  const hdr = req.headers['x-visitor-token'] || '';
+  if (typeof hdr === 'string') {
+    if (hdr.toLowerCase().startsWith('bearer ')) return hdr.slice(7).trim();
+    if (hdr.trim()) return hdr.trim();
+  }
+  const cookies = parseCookies(req);
+  return cookies.zt_visitor_token || '';
+}
+
+function extractVisitorInviteCodesFromReq(req) {
+  const token = extractVisitorTokenFromReq(req);
+  if (!token) return [];
+  const payload = vault.verifyToken(token, 'visitor');
+  if (!payload || payload.gm !== 'invite') return [];
+  const raw = Array.isArray(payload.ics) && payload.ics.length ? payload.ics : payload.ic ? [payload.ic] : [];
+  return parseInviteCodesInput(raw, 20);
+}
+
+function buildVisitorInviteSession(rawCodes) {
+  const inviteQuota = store.getInvitePoolStatus(rawCodes, { includeUnlockedKeys: true });
+  if (!inviteQuota || !inviteQuota.active) return null;
+  const ttlSec = inviteQuota.expiresAt > 0
+    ? Math.max(60, Math.ceil((inviteQuota.expiresAt - Date.now()) / 1000))
+    : 86400 * 30;
+  const token = vault.signToken({ gm: 'invite', ic: inviteQuota.code, ics: inviteQuota.codes }, 'visitor', ttlSec);
+  return {
+    token,
+    ttlSec,
+    expiresAt: inviteQuota.expiresAt || 0,
+    inviteQuota,
+    cookieHeader: `zt_visitor_token=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${ttlSec}`,
+  };
+}
+
+function getMeteredVisitorContext(gate, settings) {
+  const activeInvites = Array.isArray(gate && gate.activeInvites)
+    ? gate.activeInvites
+    : gate && gate.invite
+    ? [gate.invite]
+    : [];
+  const codes = Array.isArray(gate && gate.codes) && gate.codes.length
+    ? gate.codes
+    : activeInvites.map((x) => x.code);
+  const isMetered = Boolean(
+    settings &&
+      settings.gateMode === 'invite' &&
+      gate &&
+      gate.ok &&
+      gate.mode === 'invite' &&
+      activeInvites.length > 0 &&
+      activeInvites.every((inv) => Number(inv.metered_enabled || 0) === 1)
+  );
+  return {
+    metered: isMetered,
+    code: (activeInvites[0] && activeInvites[0].code) || '',
+    codes,
+    activeInvites,
+    invite: activeInvites[0] || null,
+    unlockedSet: isMetered ? store.getInvitePoolUnlockedSet(codes) : null,
+  };
+}
+
+function buildVisitorInviteQuota(gate, settings, { includeUnlockedKeys = true } = {}) {
+  if (!settings || settings.gateMode !== 'invite') return null;
+  if (!gate || !gate.ok || gate.mode !== 'invite') return null;
+  const codes = Array.isArray(gate.codes) && gate.codes.length
+    ? gate.codes
+    : gate.invite && gate.invite.code
+    ? [gate.invite.code]
+    : [];
+  if (!codes.length) return null;
+  return store.getInvitePoolStatus(codes, { includeUnlockedKeys });
+}
+
+function visitorCacheHeaders(settings, mCtx, pubMaxAge = 120, edgeMaxAge = 300) {
+  if (mCtx && mCtx.metered) return { 'cache-control': 'private, no-store' };
+  return apiCacheHeaders(settings, pubMaxAge, edgeMaxAge);
+}
+
+function signAudioAccess(articleId, targetUrl) {
+  const secret = String(vault.get().visitorGateSecret || 'zt-audio');
+  return crypto
+    .createHmac('sha256', secret)
+    .update(`aud|${articleId}|${normalizeZhitiaoHttps(targetUrl)}`)
+    .digest('hex')
+    .slice(0, 28);
+}
+
+function verifyAudioAccess(articleId, targetUrl, sig) {
+  if (!articleId || !targetUrl || !sig) return false;
+  const expected = signAudioAccess(articleId, targetUrl);
+  return timingSafeStrEqual(expected, String(sig));
+}
+
+function truncPreview(str, maxLen = 48) {
+  const clean = String(str || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  return clean.length > maxLen ? clean.slice(0, maxLen) + '…' : clean;
+}
+
+// Non-mutating recursive feed/list scrubber for metered invite visitors:
+// strips full body HTML/text/AI-analysis/images from unpurchased non-quote items
+// while leaving cached feed objects untouched for unmetered users & admins.
+function scrubFeedForMeteredVisitor(data, unlockedSet, depth = 0, parentKey = '') {
+  if (data === null || data === undefined || !(unlockedSet instanceof Set)) return data;
+  if (typeof data !== 'object') return data;
+  if (depth > 14) return Array.isArray(data) ? [] : null;
+  if (parentKey === 'extracts') return data;
+
+  if (Array.isArray(data)) {
+    return data.map((item) => scrubFeedForMeteredVisitor(item, unlockedSet, depth + 1, parentKey));
+  }
+
+  // Daily short-quote extract item ({ targetId, targetType, content: short sentence })
+  if (data.targetId !== undefined && data.targetType !== undefined && typeof data.content === 'string') {
+    return { ...data };
+  }
+
+  // Archive hit ({ doc_key, kind, item_id, ... }) or Advanced Search hit ({ uid, kind, id, ... })
+  if ((data.doc_key && data.kind && data.item_id) || (data.uid && data.kind && data.id)) {
+    const rawId = data.item_id || data.id;
+    const canon = canonicalizeContentTarget(data.kind, rawId);
+    const unlocked = Boolean(canon && unlockedSet.has(canon.docKey));
+    const freeQuote = Boolean(
+      data.kind === 'article' && (data.isQuote || data._freeQuote || isFreeShortQuoteObj(data))
+    );
+    if (freeQuote && canon) {
+      rememberBoundedId(knownQuoteCandidateIds, canon.id);
+    }
+    if (unlocked || freeQuote) {
+      return { ...data, _unlocked: unlocked, _freeQuote: freeQuote, _locked: false };
+    }
+    return {
+      ...data,
+      snippet: truncPreview(data.snippet || '', 48),
+      _unlocked: false,
+      _freeQuote: false,
+      _locked: true,
+    };
+  }
+
+  // Exam Topic item
+  if (data.id !== undefined && (typeof data.topic === 'string' || data.aiAnalysis !== undefined)) {
+    const canon = canonicalizeContentTarget('topic', data.id);
+    const unlocked = Boolean(canon && unlockedSet.has(canon.docKey));
+    if (unlocked) return { ...data, _unlocked: true, _locked: false };
+    const out = { ...data };
+    delete out.aiAnalysis;
+    delete out.aiExample;
+    delete out.linkArticles;
+    if (typeof out.topic === 'string') out.topic = truncPreview(out.topic, 140);
+    if (typeof out.snippet === 'string') out.snippet = truncPreview(out.snippet, 48);
+    out._unlocked = false;
+    out._locked = true;
+    return out;
+  }
+
+  // Community Post / Paragraph item
+  if (
+    (data.id !== undefined || data.paragraphId !== undefined) &&
+    (data.conception !== undefined ||
+      data.htmlContent !== undefined ||
+      data.paragraphId !== undefined ||
+      (data.circle && typeof data.circle === 'object'))
+  ) {
+    const pid = String(data.id ?? data.paragraphId ?? '').trim();
+    const canon = canonicalizeContentTarget('post', pid);
+    const unlocked = Boolean(canon && unlockedSet.has(canon.docKey));
+    if (unlocked) return { ...data, _unlocked: true, _locked: false };
+    const rawBody = String(data.content || data.htmlContent || data.html || data.text || '');
+    const plainLen = rawBody.replace(/<[^>]+>/g, '').replace(/\s+/g, '').length;
+    const out = { ...data };
+    delete out.htmlContent;
+    delete out.html;
+    delete out.text;
+    delete out.plain_text;
+    delete out.imgList;
+    delete out.images;
+    if (!out.wordCount && plainLen > 0) out.wordCount = plainLen;
+    if (out.content !== undefined) out.content = truncPreview(rawBody, 48);
+    if (out.snippet !== undefined) out.snippet = truncPreview(out.snippet || rawBody, 48);
+    out._unlocked = false;
+    out._locked = true;
+    return out;
+  }
+
+  // Article item (exclude collections/monthly/flashcards/plans which use `name` or `flashCardSubjectList`)
+  if (
+    data.id !== undefined &&
+    data.title !== undefined &&
+    data.name === undefined &&
+    !data.flashCardSubjectList &&
+    !data.monthlyList &&
+    !data.scheduleList &&
+    !data.dateList
+  ) {
+    if (parentKey === 'sentenceArticle') {
+      rememberBoundedId(knownSentenceIds, data.id);
+      return { ...data, _freeQuote: true, _locked: false };
+    }
+    const canon = canonicalizeContentTarget('article', data.id);
+    const unlocked = Boolean(canon && unlockedSet.has(canon.docKey));
+    const freeQuote = Boolean(
+      (canon && knownSentenceIds.has(canon.id)) || isFreeShortQuoteObj(data)
+    );
+    if (freeQuote && canon) {
+      rememberBoundedId(knownQuoteCandidateIds, canon.id);
+    }
+    if (unlocked || freeQuote) {
+      return { ...data, _unlocked: unlocked, _freeQuote: freeQuote, _locked: false };
+    }
+    const rawBody = String(data.content || data.contentHtml || data.text || data.plain_text || '');
+    const plainLen = rawBody.replace(/<[^>]+>/g, '').replace(/\s+/g, '').length;
+    const out = { ...data };
+    delete out.content;
+    delete out.contentHtml;
+    delete out.text;
+    delete out.plain_text;
+    if (!out.wordCount && plainLen > 0) out.wordCount = plainLen;
+    if (typeof out.briefIntroduction === 'string') out.briefIntroduction = truncPreview(out.briefIntroduction, 90);
+    if (typeof out.snippet === 'string') out.snippet = truncPreview(out.snippet, 48);
+    out._unlocked = false;
+    out._freeQuote = false;
+    out._locked = true;
+    return out;
+  }
+
+  // Container / wrapper object: recursively clone and scrub children
+  const out = {};
+  for (const [k, v] of Object.entries(data)) {
+    if (k === 'sentenceArticle' && v && typeof v === 'object') {
+      if (v.id !== undefined) rememberBoundedId(knownSentenceIds, v.id);
+      out[k] = { ...v, _freeQuote: true, _locked: false };
+    } else if (k === 'extracts') {
+      out[k] = v;
+    } else if (v && typeof v === 'object') {
+      out[k] = scrubFeedForMeteredVisitor(v, unlockedSet, depth + 1, k);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
 }
 
 function sendCompressed(req, res, code, buf, contentType, extraHeaders = {}) {
@@ -1691,6 +2033,8 @@ function serveSpaHtml(req, res, { adminBase = '', adminAuthed = false, extraHead
     // Zero-RTT bootstrap & cached Home hydration directly in index.html over CF Tunnel!
     const settings = store.getSettings();
     const gateCheck = security.verifyVisitorRequest(req, settings);
+    const mCtx = getMeteredVisitorContext(gateCheck, settings);
+    const inviteQuota = buildVisitorInviteQuota(gateCheck, settings, { includeUnlockedKeys: true });
     const accountConfigured = Boolean(client.token || auth.canAutoRefresh() || settings.offlineOnly);
     const bootObj = {
       gateMode: settings.gateMode,
@@ -1702,19 +2046,29 @@ function serveSpaHtml(req, res, { adminBase = '', adminAuthed = false, extraHead
       siteSubtitle: settings.siteSubtitle,
       exposure: settings.exposure,
       accountConfigured,
+      inviteQuota,
       ...(isGenuineLocalhost(req) ? { localAdminEntry: vault.get().adminPath } : {}),
     };
     let inject = `<script>window.__ZT_BOOTSTRAP__=${safeInlineJson(bootObj)};`;
     if (gateCheck.ok && accountConfigured && settings.exposure && settings.exposure.home_daily) {
+      const todayCn = toChinaDateStr(Date.now());
       const dHit = store.getFeedCache('daily', true);
-      if (dHit.hit && dHit.data) {
+      const latestDailyDs = dHit.hit && dHit.data ? getLatestDailyScheduleDateStr(dHit.data) : '';
+      if (dHit.hit && dHit.data && !dHit.stale && (!latestDailyDs || latestDailyDs >= todayCn)) {
         const exHit = store.getFeedCache('daily:extracts', true);
         const hHit = store.getFeedCache('daily:hot:1:12', true);
-        const homeInit = {
+        const rawHomeInit = {
           daily: sanitizeOut(dHit.data),
           extracts: exHit.hit && Array.isArray(exHit.data) ? sanitizeOut(exHit.data) : [],
           hot: hHit.hit && hHit.data ? sanitizeOut(hHit.data) : { hasMore: true, list: [] },
         };
+        const homeInit = mCtx.metered
+          ? {
+              daily: scrubFeedForMeteredVisitor(rawHomeInit.daily, mCtx.unlockedSet),
+              extracts: rawHomeInit.extracts,
+              hot: scrubFeedForMeteredVisitor(rawHomeInit.hot, mCtx.unlockedSet),
+            }
+          : rawHomeInit;
         inject += `window.__ZT_HOME_INIT__=${safeInlineJson(homeInit)};`;
       }
     }
@@ -1836,22 +2190,86 @@ const server = http.createServer(async (req, res) => {
       return sendJson(req, res, 403, { error: 'ip_banned', message: '访问受限' });
     }
 
-    const resolveInviteExpiresAt = (input = {}) => {
-      const hoursRaw = input.expiresInHours !== undefined ? input.expiresInHours : input.hours;
+    const resolveInviteDurationMs = (input = {}) => {
+      if (input.durationMs !== undefined && input.durationMs !== '' && input.durationMs !== null) {
+        const ms = Number(input.durationMs);
+        if (Number.isFinite(ms) && ms >= 0) return Math.round(ms);
+      }
+      const hoursRaw =
+        input.expiresInHours !== undefined
+          ? input.expiresInHours
+          : input.hours !== undefined
+          ? input.hours
+          : input.durationHours;
       if (hoursRaw !== undefined && hoursRaw !== '' && hoursRaw !== null) {
         const h = Number(hoursRaw);
-        if (Number.isFinite(h) && h > 0) return Date.now() + Math.round(h * 3600 * 1000);
+        if (Number.isFinite(h) && h > 0) return Math.round(h * 3600 * 1000);
         if (Number.isFinite(h) && h === 0) return 0;
       }
-      const daysRaw = input.expiresInDays !== undefined ? input.expiresInDays : input.days;
+      const daysRaw =
+        input.expiresInDays !== undefined
+          ? input.expiresInDays
+          : input.days !== undefined
+          ? input.days
+          : input.durationDays;
       if (daysRaw !== undefined && daysRaw !== '' && daysRaw !== null) {
         const d = Number(daysRaw);
-        if (Number.isFinite(d) && d > 0) return Date.now() + Math.round(d * 86400 * 1000);
+        if (Number.isFinite(d) && d > 0) return Math.round(d * 86400 * 1000);
         if (Number.isFinite(d) && d === 0) return 0;
       }
-      const abs = Number(input.expiresAt || 0);
-      return Number.isFinite(abs) && abs > 0 ? abs : 0;
+      return undefined;
     };
+
+    const mergeInviteInput = (body = {}, qParams = q) => {
+      const pick = (...keys) => {
+        for (const k of keys) {
+          if (body && body[k] !== undefined) return body[k];
+        }
+        for (const k of keys) {
+          if (qParams && qParams.has(k)) return qParams.get(k);
+        }
+        return undefined;
+      };
+      const merged = {
+        code: pick('code'),
+        note: pick('note'),
+        durationMs: pick('durationMs'),
+        expiresInHours: pick('expiresInHours', 'hours', 'durationHours'),
+        expiresInDays: pick('expiresInDays', 'days', 'durationDays'),
+        expiresAt: pick('expiresAt'),
+        activateOnFirstUse: pick('activateOnFirstUse', 'activationMode', 'timerOnFirstUse', 'firstUseTimer'),
+        resetActivation: pick('resetActivation'),
+        enabled: pick('enabled'),
+        enableGate: pick('enableGate', 'enableInviteGate'),
+        meteredEnabled: pick('meteredEnabled', 'metered', 'billingEnabled', 'billing'),
+        postQuota: pick('postQuota', 'quota'),
+        addQuota: pick('addQuota'),
+      };
+      const resolvedDur = resolveInviteDurationMs(merged);
+      if (resolvedDur !== undefined) merged.durationMs = resolvedDur;
+      return merged;
+    };
+
+    const formatInviteEnvelope = (inv, extra = {}) => ({
+      ok: true,
+      code: inv.code,
+      note: inv.note,
+      enabled: Boolean(inv.enabled),
+      expiresAt: inv.expires_at,
+      expiresAtIso: inv.expires_at > 0 ? new Date(inv.expires_at).toISOString() : null,
+      activateOnFirstUse: Boolean(inv.activate_on_first_use),
+      durationMs: inv.duration_ms || 0,
+      durationHours: inv.duration_ms > 0 ? Number((inv.duration_ms / 3600000).toFixed(4)) : 0,
+      activatedAt: inv.activated_at || 0,
+      activatedAtIso: inv.activated_at > 0 ? new Date(inv.activated_at).toISOString() : null,
+      pendingActivation: Boolean(inv.pending_activation),
+      meteredEnabled: Boolean(inv.metered_enabled),
+      postQuota: inv.post_quota,
+      unlockedCount: inv.unlocked_count,
+      remainingQuota: inv.remaining_quota,
+      ...extra,
+      invite: inv,
+    });
 
     // ==================== 0. LOCALHOST-ONLY UNAUTHENTICATED INVITE API ====================
     if (p === '/api/local/invites' || p.startsWith('/api/local/invites/')) {
@@ -1869,38 +2287,58 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/local/invites' && req.method === 'POST') {
         let body = {};
         try { body = await readJsonBody(req); } catch {}
-        const merged = {
-          code: body.code !== undefined ? body.code : q.get('code') || '',
-          note: body.note !== undefined ? body.note : q.get('note') || '',
-          maxUses: body.maxUses !== undefined ? body.maxUses : (body.uses !== undefined ? body.uses : (q.get('maxUses') || q.get('uses') || 0)),
-          expiresInHours: body.expiresInHours !== undefined ? body.expiresInHours : (body.hours !== undefined ? body.hours : (q.get('expiresInHours') ?? q.get('hours'))),
-          expiresInDays: body.expiresInDays !== undefined ? body.expiresInDays : (body.days !== undefined ? body.days : (q.get('expiresInDays') ?? q.get('days'))),
-          expiresAt: body.expiresAt !== undefined ? body.expiresAt : q.get('expiresAt'),
-          enableGate: body.enableGate !== undefined ? body.enableGate : (body.enableInviteGate !== undefined ? body.enableInviteGate : q.get('enableGate')),
-        };
-        const expiresAt = resolveInviteExpiresAt(merged);
+        const merged = mergeInviteInput(body, q);
         const created = store.createInvite({
           code: String(merged.code || '').trim() || crypto.randomBytes(4).toString('hex').toUpperCase(),
           note: String(merged.note || ''),
-          maxUses: Math.max(0, Number(merged.maxUses || 0)),
-          expiresAt,
+          durationMs: merged.durationMs,
+          expiresAt: merged.expiresAt !== undefined ? Number(merged.expiresAt || 0) : 0,
+          activateOnFirstUse: merged.activateOnFirstUse,
+          meteredEnabled: merged.meteredEnabled,
+          postQuota: merged.postQuota,
         });
         if (merged.enableGate === true || merged.enableGate === 'true' || merged.enableGate === '1') {
           store.updateSettings({ gateMode: 'invite' });
         }
         store.logAudit({ ip, actor: 'local_api', event: 'local_invite_created', path: p, status: 200, detail: created.code });
-        return sendJson(req, res, 200, {
-          ok: true,
-          code: created.code,
-          note: created.note,
-          maxUses: created.max_uses,
-          expiresAt: created.expires_at,
-          expiresAtIso: created.expires_at > 0 ? new Date(created.expires_at).toISOString() : null,
-          gateMode: store.getSettings().gateMode,
-          invite: created,
-        });
+        return sendJson(req, res, 200, formatInviteEnvelope(created, { gateMode: store.getSettings().gateMode }));
+      }
+      const mLocalUnlocked = p.match(/^\/api\/local\/invites\/([^/]+)\/unlocked$/);
+      if (mLocalUnlocked && req.method === 'GET') {
+        const code = decodeURIComponent(mLocalUnlocked[1]);
+        const inv = store.getInvite(code);
+        if (!inv) return sendJson(req, res, 404, { ok: false, error: 'not_found', message: '邀请码不存在' });
+        return sendJson(req, res, 200, formatInviteEnvelope(inv, { list: store.listInviteUnlockedItems(code, q.get('limit') || 500) }));
       }
       const mLocalInv = p.match(/^\/api\/local\/invites\/([^/]+)$/);
+      if (mLocalInv && req.method === 'GET') {
+        const code = decodeURIComponent(mLocalInv[1]);
+        const inv = store.getInvite(code);
+        if (!inv) return sendJson(req, res, 404, { ok: false, error: 'not_found', message: '邀请码不存在' });
+        return sendJson(
+          req,
+          res,
+          200,
+          formatInviteEnvelope(inv, {
+            gateMode: store.getSettings().gateMode,
+            unlockedItems: store.listInviteUnlockedItems(code, q.get('limit') || 500),
+          })
+        );
+      }
+      if (mLocalInv && (req.method === 'PUT' || req.method === 'PATCH' || req.method === 'POST')) {
+        const code = decodeURIComponent(mLocalInv[1]);
+        let body = {};
+        try { body = await readJsonBody(req); } catch {}
+        const merged = mergeInviteInput(body, q);
+        const updated = store.updateInvite(code, merged);
+        store.logAudit({ ip, actor: 'local_api', event: 'local_invite_updated', path: p, status: updated ? 200 : 404, detail: code });
+        return sendJson(
+          req,
+          res,
+          updated ? 200 : 404,
+          updated ? formatInviteEnvelope(updated, { gateMode: store.getSettings().gateMode }) : { ok: false, error: 'not_found' }
+        );
+      }
       if (mLocalInv && req.method === 'DELETE') {
         const code = decodeURIComponent(mLocalInv[1]);
         const ok = store.deleteInvite(code);
@@ -2196,22 +2634,62 @@ const server = http.createServer(async (req, res) => {
         return sendJson(req, res, 200, { ok: true, throttle: throttleInfo() });
       }
 
-      // Invites CRUD
+      // Invites CRUD (with per-invite metered browsing, quota & first-entry activation controls)
       if (p === '/api/admin/invites') {
         if (req.method === 'GET') return sendJson(req, res, 200, { list: store.listInvites() });
         if (req.method === 'POST') {
           const b = await readJsonBody(req);
+          const merged = mergeInviteInput(b, q);
           const created = store.createInvite({
-            code: b.code || crypto.randomBytes(4).toString('hex').toUpperCase(),
-            note: b.note || '',
-            maxUses: Number(b.maxUses || 0),
-            expiresAt: resolveInviteExpiresAt(b),
+            code: String(merged.code || '').trim() || crypto.randomBytes(4).toString('hex').toUpperCase(),
+            note: String(merged.note || ''),
+            durationMs: merged.durationMs,
+            expiresAt: merged.expiresAt !== undefined ? Number(merged.expiresAt || 0) : 0,
+            activateOnFirstUse: merged.activateOnFirstUse,
+            meteredEnabled: merged.meteredEnabled,
+            postQuota: merged.postQuota,
           });
-          store.logAudit({ ip, actor: 'admin', event: 'invite_created', path: p, status: 200, detail: created.code });
-          return sendJson(req, res, 200, { ok: true, invite: created });
+          store.logAudit({
+            ip,
+            actor: 'admin',
+            event: 'invite_created',
+            path: p,
+            status: 200,
+            detail: `${created.code}${created.activate_on_first_use ? ' (activate_on_first_use)' : ''}${created.metered_enabled ? ` (metered=${created.post_quota})` : ''}`,
+          });
+          return sendJson(req, res, 200, formatInviteEnvelope(created));
         }
       }
+      const mInvUnlocked = p.match(/^\/api\/admin\/invites\/([^/]+)\/unlocked$/);
+      if (mInvUnlocked && req.method === 'GET') {
+        const code = decodeURIComponent(mInvUnlocked[1]);
+        const inv = store.getInvite(code);
+        if (!inv) return sendJson(req, res, 404, { error: 'not_found', message: '邀请码不存在' });
+        return sendJson(req, res, 200, formatInviteEnvelope(inv, { list: store.listInviteUnlockedItems(code, q.get('limit') || 500) }));
+      }
       const mInv = p.match(/^\/api\/admin\/invites\/([^/]+)$/);
+      if (mInv && req.method === 'GET') {
+        const code = decodeURIComponent(mInv[1]);
+        const inv = store.getInvite(code);
+        if (!inv) return sendJson(req, res, 404, { error: 'not_found', message: '邀请码不存在' });
+        return sendJson(req, res, 200, formatInviteEnvelope(inv, { unlockedItems: store.listInviteUnlockedItems(code, q.get('limit') || 500) }));
+      }
+      if (mInv && (req.method === 'PUT' || req.method === 'PATCH')) {
+        const code = decodeURIComponent(mInv[1]);
+        const b = await readJsonBody(req);
+        const merged = mergeInviteInput(b, q);
+        const updated = store.updateInvite(code, merged);
+        if (!updated) return sendJson(req, res, 404, { error: 'not_found', message: '邀请码不存在' });
+        store.logAudit({
+          ip,
+          actor: 'admin',
+          event: 'invite_updated',
+          path: p,
+          status: 200,
+          detail: `${updated.code} metered=${updated.metered_enabled} quota=${updated.post_quota} act=${updated.activate_on_first_use}`,
+        });
+        return sendJson(req, res, 200, formatInviteEnvelope(updated));
+      }
       if (mInv && req.method === 'DELETE') {
         const ok = store.deleteInvite(decodeURIComponent(mInv[1]));
         return sendJson(req, res, ok ? 200 : 404, { ok });
@@ -2402,11 +2880,18 @@ const server = http.createServer(async (req, res) => {
       // Bootstrap config for frontend (never leaks adminPath, uid, or passcode)
       if (p === '/api/v1/bootstrap') {
         const gateCheck = security.verifyVisitorRequest(req, settings);
+        const inviteQuota = buildVisitorInviteQuota(gateCheck, settings, { includeUnlockedKeys: true });
         const extra = { 'cache-control': 'no-store' };
         // Sync HttpOnly cookie when authenticated via header so <img>/<audio> media-proxy requests always authenticate over CF Tunnel
         const hdrTok = String(req.headers['x-visitor-token'] || '').trim();
         if (settings.gateMode !== 'open' && gateCheck.ok && hdrTok && !String(req.headers.cookie || '').includes('zt_visitor_token=')) {
-          extra['set-cookie'] = `zt_visitor_token=${encodeURIComponent(hdrTok)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${86400 * 14}`;
+          const syncMaxAge =
+            gateCheck.mode === 'invite' && inviteQuota
+              ? inviteQuota.expiresAt > 0
+                ? Math.max(60, Math.ceil((inviteQuota.expiresAt - Date.now()) / 1000))
+                : 86400 * 30
+              : 86400 * 14;
+          extra['set-cookie'] = `zt_visitor_token=${encodeURIComponent(hdrTok)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${syncMaxAge}`;
         }
         return sendJson(req, res, 200, {
           gateMode: settings.gateMode,
@@ -2418,8 +2903,23 @@ const server = http.createServer(async (req, res) => {
           siteSubtitle: settings.siteSubtitle,
           exposure: settings.exposure,
           accountConfigured: Boolean(client.token || auth.canAutoRefresh() || settings.offlineOnly),
+          inviteQuota,
           ...(isGenuineLocalhost(req) ? { localAdminEntry: vault.get().adminPath } : {}),
         }, extra);
+      }
+
+      // Visitor Gate Logout (clear HttpOnly visitor invite/passcode cookie)
+      if (p === '/api/v1/gate/logout' && req.method === 'POST') {
+        return sendJson(
+          req,
+          res,
+          200,
+          { ok: true },
+          {
+            'cache-control': 'no-store',
+            'set-cookie': 'zt_visitor_token=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0',
+          }
+        );
       }
 
       // Visitor Gate Unlock
@@ -2443,22 +2943,160 @@ const server = http.createServer(async (req, res) => {
           });
         }
         if (settings.gateMode === 'invite') {
-          const code = String(b.inviteCode || b.code || '').trim();
-          const resInv = store.consumeInvite(code);
+          const rawInput = b.codes !== undefined ? b.codes : (b.inviteCode || b.code || '');
+          const existingCodes = extractVisitorInviteCodesFromReq(req);
+          const existingSet = new Set(existingCodes);
+          const resInv = store.consumeInviteBatch(rawInput, { skipIncrementSet: existingSet });
           if (!resInv.ok) {
-            const msgMap = { invalid_code: '邀请码无效或已停用', expired_code: '邀请码已过期', quota_exceeded: '邀请码使用次数已达上限' };
-            store.logAudit({ ip, actor: 'visitor', event: 'gate_invite_fail', path: p, status: 401, detail: resInv.reason });
-            return sendJson(req, res, 401, { error: resInv.reason, message: msgMap[resInv.reason] || '邀请码无效' });
+            const label = resInv.failedCode ? `「${resInv.failedCode}」` : '';
+            const msgMap = {
+              invalid_code: `邀请码${label}无效或已停用`,
+              expired_code: `邀请码${label}已过期`,
+              too_many_invites: '单次最多同时绑定 20 个邀请码',
+            };
+            store.logAudit({ ip, actor: 'visitor', event: 'gate_invite_fail', path: p, status: 401, detail: `${resInv.reason}:${resInv.failedCode || ''}` });
+            return sendJson(req, res, 401, {
+              error: resInv.reason,
+              failedCode: resInv.failedCode || '',
+              message: msgMap[resInv.reason] || '邀请码无效',
+            });
           }
-          const ttlSec = resInv.expiresAt > 0
-            ? Math.max(1, Math.ceil((resInv.expiresAt - Date.now()) / 1000))
-            : 86400 * 30;
-          const token = vault.signToken({ gm: 'invite', ic: resInv.code }, 'visitor', ttlSec);
-          store.logAudit({ ip, actor: 'visitor', event: 'gate_invite_ok', path: p, status: 200, detail: resInv.code });
-          return sendJson(req, res, 200, { ok: true, token, expiresAt: resInv.expiresAt || 0 }, {
-            'set-cookie': `zt_visitor_token=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${ttlSec}`,
+          const sess = buildVisitorInviteSession(resInv.codes);
+          if (!sess) {
+            return sendJson(req, res, 401, { error: 'invalid_code', message: '邀请码无效或已过期' });
+          }
+          store.logAudit({ ip, actor: 'visitor', event: 'gate_invite_ok', path: p, status: 200, detail: resInv.codes.join(',') });
+          return sendJson(req, res, 200, { ok: true, token: sess.token, expiresAt: sess.expiresAt, inviteQuota: sess.inviteQuota }, {
+            'cache-control': 'no-store',
+            'set-cookie': sess.cookieHeader,
           });
         }
+      }
+
+      // Append / Import additional invite code(s) into the visitor's active invite wallet
+      if (p === '/api/v1/invite/import' && req.method === 'POST') {
+        const rlImp = security.checkRateLimit(`gate:${ip}`, 12, 60 * 1000);
+        if (!rlImp.ok) return sendJson(req, res, 429, { error: 'rate_limited', message: '验证过于频繁，请稍后再试' });
+        if (settings.gateMode !== 'invite') {
+          return sendJson(req, res, 400, { error: 'not_invite_mode', message: '当前站点未开启邀请码模式' });
+        }
+        const b = await readJsonBody(req);
+        const rawInput = b.codes !== undefined ? b.codes : (b.inviteCode || b.code || '');
+        const rawTokens = splitInviteCodesRaw(rawInput, 21);
+        if (!rawTokens.length) {
+          return sendJson(req, res, 400, { error: 'invalid_code', message: '请输入要导入的邀请码' });
+        }
+        if (rawTokens.length > 20) {
+          return sendJson(req, res, 400, { error: 'too_many_invites', message: '最多同时绑定 20 个邀请码' });
+        }
+        for (const tok of rawTokens) {
+          if (!/^[a-zA-Z0-9_-]{4,32}$/.test(tok)) {
+            return sendJson(req, res, 400, { error: 'invalid_code', failedCode: tok.slice(0, 32), message: `邀请码「${tok.slice(0, 32)}」格式无效` });
+          }
+        }
+        const existingCodes = extractVisitorInviteCodesFromReq(req);
+        const existingSet = new Set(existingCodes);
+        const newOnly = rawTokens.filter((c) => !existingSet.has(c));
+        if (newOnly.length > 0) {
+          const resBatch = store.consumeInviteBatch(newOnly, { skipIncrementSet: existingSet });
+          if (!resBatch.ok) {
+            const label = resBatch.failedCode ? `「${resBatch.failedCode}」` : '';
+            const msgMap = {
+              invalid_code: `邀请码${label}无效或已停用`,
+              expired_code: `邀请码${label}已过期`,
+              too_many_invites: '最多同时绑定 20 个邀请码',
+            };
+            store.logAudit({ ip, actor: 'visitor', event: 'invite_import_fail', path: p, status: 401, detail: `${resBatch.reason}:${resBatch.failedCode || ''}` });
+            return sendJson(req, res, 401, {
+              error: resBatch.reason,
+              failedCode: resBatch.failedCode || '',
+              message: msgMap[resBatch.reason] || '邀请码无效',
+            });
+          }
+        }
+        let merged = [...existingCodes, ...newOnly];
+        if (merged.length > 20) {
+          // Prune inactive/expired historical codes with 0 unlocked items first, preserving expired codes that still hold purchases
+          const activeExisting = [];
+          const expiredWithPurchases = [];
+          for (const c of existingCodes) {
+            if (store.isInviteActive(c)) {
+              activeExisting.push(c);
+            } else {
+              const invRow = store.getInvite(c);
+              if (invRow && invRow.enabled && Number(invRow.unlocked_count || 0) > 0) {
+                expiredWithPurchases.push({ code: c, unlocked: Number(invRow.unlocked_count || 0) });
+              }
+            }
+          }
+          const slotsForExpired = Math.max(0, 20 - activeExisting.length - newOnly.length);
+          const keptExpired = expiredWithPurchases
+            .sort((a, b) => b.unlocked - a.unlocked)
+            .slice(0, slotsForExpired)
+            .map((x) => x.code);
+          merged = [...activeExisting, ...keptExpired, ...newOnly];
+          if (merged.length > 20) {
+            return sendJson(req, res, 400, { error: 'too_many_invites', message: '最多同时绑定 20 个有效邀请码，请先移除部分旧码' });
+          }
+        }
+        const sess = buildVisitorInviteSession(merged);
+        if (!sess) {
+          return sendJson(req, res, 401, { error: 'invalid_code', message: '所提交的邀请码均无效或已过期' });
+        }
+        store.logAudit({ ip, actor: 'visitor', event: 'invite_imported', path: p, status: 200, detail: `+${newOnly.join(',')} total=${sess.inviteQuota.codes.length}` });
+        return sendJson(
+          req,
+          res,
+          200,
+          {
+            ok: true,
+            importedCount: newOnly.length,
+            alreadyBoundCount: rawTokens.length - newOnly.length,
+            token: sess.token,
+            expiresAt: sess.expiresAt,
+            inviteQuota: sess.inviteQuota,
+          },
+          {
+            'cache-control': 'no-store',
+            'set-cookie': sess.cookieHeader,
+          }
+        );
+      }
+
+      // Remove a single invite code from the visitor's bound invite wallet
+      if (p === '/api/v1/invite/remove' && req.method === 'POST') {
+        const b = await readJsonBody(req);
+        const targetCode = String(b.code || '').trim();
+        const existingCodes = extractVisitorInviteCodesFromReq(req);
+        if (!targetCode || !existingCodes.length) {
+          return sendJson(req, res, 400, { error: 'bad_param', message: '未找到可移除的邀请码' });
+        }
+        const remainingCodes = existingCodes.filter((c) => c !== targetCode);
+        const sess = remainingCodes.length ? buildVisitorInviteSession(remainingCodes) : null;
+        if (!sess) {
+          store.logAudit({ ip, actor: 'visitor', event: 'invite_removed_logout', path: p, status: 200, detail: targetCode });
+          return sendJson(
+            req,
+            res,
+            200,
+            { ok: true, loggedOut: true, inviteQuota: null },
+            {
+              'cache-control': 'no-store',
+              'set-cookie': 'zt_visitor_token=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0',
+            }
+          );
+        }
+        store.logAudit({ ip, actor: 'visitor', event: 'invite_removed', path: p, status: 200, detail: `-${targetCode} left=${sess.inviteQuota.codes.join(',')}` });
+        return sendJson(
+          req,
+          res,
+          200,
+          { ok: true, loggedOut: false, token: sess.token, expiresAt: sess.expiresAt, inviteQuota: sess.inviteQuota },
+          {
+            'cache-control': 'no-store',
+            'set-cookie': sess.cookieHeader,
+          }
+        );
       }
 
       // Per-IP rate limiting + Visitor Gate enforcement (all visitor exports/PDFs/ZIPs execute 100% client-side with zero server storage)
@@ -2469,6 +3107,258 @@ const server = http.createServer(async (req, res) => {
       const gate = security.verifyVisitorRequest(req, settings);
       if (!gate.ok) {
         return sendJson(req, res, 401, { error: 'gate_required', gateMode: settings.gateMode, message: '请先输入访问口令或邀请码' });
+      }
+      const mCtx = getMeteredVisitorContext(gate, settings);
+      const wrapFeed = (payload) => (mCtx.metered ? scrubFeedForMeteredVisitor(payload, mCtx.unlockedSet) : payload);
+      const feedHdr = (pubMax = 120, edgeMax = 300) => visitorCacheHeaders(settings, mCtx, pubMax, edgeMax);
+
+      // --- Visitor Invite Quota Status, Purchased Posts List & Atomic Post Purchase Unlock ---
+      if (p === '/api/v1/invite/status' && req.method === 'GET') {
+        const inviteQuota = buildVisitorInviteQuota(gate, settings, { includeUnlockedKeys: true });
+        return sendJson(
+          req,
+          res,
+          200,
+          { ok: true, gateMode: settings.gateMode, mode: gate.mode, inviteQuota },
+          { 'cache-control': 'private, no-store' }
+        );
+      }
+
+      if (p === '/api/v1/invite/purchased' && req.method === 'GET') {
+        const inviteQuota = buildVisitorInviteQuota(gate, settings, { includeUnlockedKeys: true });
+        const list = mCtx.codes && mCtx.codes.length
+          ? store.listPoolUnlockedItems(mCtx.codes, q.get('limit') || 500)
+          : [];
+        return sendJson(
+          req,
+          res,
+          200,
+          { ok: true, total: list.length, list, inviteQuota },
+          { 'cache-control': 'private, no-store' }
+        );
+      }
+
+      if (p === '/api/v1/invite/unlock' && req.method === 'POST') {
+        const ulRl = security.checkRateLimit(`invite_unlock:${ip}`, 60, 60 * 1000);
+        if (!ulRl.ok) {
+          return sendJson(req, res, 429, { error: 'rate_limited', message: '解锁操作过于频繁，请稍后再试' });
+        }
+        const b = await readJsonBody(req);
+        const rawItems = Array.isArray(b.items) ? b.items : b.kind && b.id ? [{ kind: b.kind, id: b.id, title: b.title }] : [];
+        if (!rawItems.length) {
+          return sendJson(req, res, 400, { error: 'bad_param', message: '缺少待解锁帖子参数' });
+        }
+        if (rawItems.length > 80) {
+          return sendJson(req, res, 400, { error: 'too_many_items', message: '单次最多同时解锁 80 篇内容' });
+        }
+        if (!mCtx.metered) {
+          const inviteQuota = buildVisitorInviteQuota(gate, settings, { includeUnlockedKeys: true });
+          return sendJson(
+            req,
+            res,
+            200,
+            { ok: true, metered: false, charged: 0, newlyUnlockedKeys: [], inviteQuota },
+            { 'cache-control': 'private, no-store' }
+          );
+        }
+
+        const targets = [];
+        const seenKeys = new Set();
+        for (const it of rawItems) {
+          const canon = canonicalizeContentTarget(it && it.kind, it && it.id);
+          if (!canon || seenKeys.has(canon.docKey)) continue;
+          seenKeys.add(canon.docKey);
+          targets.push({ ...canon, fallbackTitle: String((it && it.title) || '').slice(0, 200) });
+        }
+        if (!targets.length) {
+          return sendJson(req, res, 400, { error: 'bad_param', message: '无效的内容标识' });
+        }
+
+        // Phase 1 (Zero upstream calls): classify targets purely from local archive, blacklist & known free quotes
+        hydrateDailySentenceIdsFromCache();
+        const singleMode = targets.length === 1;
+        const chargeCandidates = [];
+        const freeQuoteKeys = [];
+        let singleBlocked = false;
+        for (const t of targets) {
+          if (mCtx.unlockedSet.has(t.docKey)) continue;
+          if (t.kind !== 'flashcard' && store.isIdBlacklisted(t.kind, t.id)) {
+            if (singleMode) singleBlocked = true;
+            continue;
+          }
+          const cachedDoc = t.kind === 'flashcard' ? null : store.getArchiveDoc(t.kind, t.id);
+          if (cachedDoc) {
+            const blText = [cachedDoc.title, cachedDoc.subtitle, cachedDoc.text, cachedDoc.topic].filter(Boolean).join(' ');
+            if (blText && store.isTextBlacklisted(blText)) {
+              if (singleMode) singleBlocked = true;
+              continue;
+            }
+            if (t.kind === 'article' && (isFreeShortQuoteObj(cachedDoc) || knownSentenceIds.has(t.id))) {
+              freeQuoteKeys.push(t.docKey);
+              continue;
+            }
+            const knownTitle =
+              t.kind === 'post'
+                ? cachedDoc.conception || `${cachedDoc.author || '练笔'}的作品` || t.fallbackTitle
+                : t.kind === 'topic'
+                ? cachedDoc.tags
+                  ? `作文题 · ${cachedDoc.tags}`
+                  : t.fallbackTitle || `作文题 #${t.id}`
+                : cachedDoc.title || t.fallbackTitle;
+            chargeCandidates.push({
+              ...t,
+              title: String(knownTitle || `${t.kind} #${t.id}`).slice(0, 200),
+              isLocalKnown: true,
+            });
+            continue;
+          }
+          if (t.kind === 'article' && knownSentenceIds.has(t.id)) {
+            freeQuoteKeys.push(t.docKey);
+            continue;
+          }
+          chargeCandidates.push({
+            ...t,
+            title: String(t.fallbackTitle || (t.kind === 'flashcard' ? `速记闪卡 #${t.id}` : `${t.kind} #${t.id}`)).slice(0, 200),
+            isLocalKnown: false,
+          });
+        }
+
+        if (singleBlocked && chargeCandidates.length === 0 && freeQuoteKeys.length === 0) {
+          return sendJson(req, res, 404, { error: 'not_found', message: '内容不存在或已下线' }, { 'cache-control': 'private, no-store' });
+        }
+
+        // Phase 2 (Atomic SQLite quota deduction BEFORE any upstream call — 0-quota requests NEVER hit upstream!)
+        const resUnlock = store.unlockInviteItemsAcrossPool(mCtx.codes, chargeCandidates);
+        if (!resUnlock.ok) {
+          if (resUnlock.reason === 'invite_quota_exceeded') {
+            return sendJson(
+              req,
+              res,
+              402,
+              {
+                error: 'invite_quota_exceeded',
+                message: `浏览额度不足：本次需消耗 ${resUnlock.needed} 篇，当前仅剩 ${resUnlock.remaining} / ${resUnlock.total} 篇`,
+                needed: resUnlock.needed,
+                remaining: resUnlock.remaining,
+                total: resUnlock.total,
+                used: resUnlock.used,
+                inviteQuota: store.getInvitePoolStatus(mCtx.codes, { includeUnlockedKeys: true }),
+              },
+              { 'cache-control': 'private, no-store' }
+            );
+          }
+          return sendJson(req, res, 401, { error: 'gate_required', message: '邀请码已失效或过期' }, { 'cache-control': 'private, no-store' });
+        }
+
+        // Phase 3 (Post-payment verification for newly charged uncached items only; auto-refund on 404 / blacklist / free short quote)
+        const newlySet = new Set(resUnlock.newlyUnlockedKeys || []);
+        const unknownCharged = chargeCandidates.filter((c) => !c.isLocalKnown && newlySet.has(c.docKey));
+        const refundedKeys = [];
+        let singleVerifyErr = null;
+        if (unknownCharged.length > 0) {
+          let vCursor = 0;
+          const workers = Array.from({ length: Math.min(2, unknownCharged.length) }, async () => {
+            while (vCursor < unknownCharged.length) {
+              const t = unknownCharged[vCursor++];
+              try {
+                if (t.kind === 'article') {
+                  const doc = await getArticle(t.id);
+                  if (isFreeShortQuoteObj(doc)) {
+                    rememberBoundedId(knownQuoteCandidateIds, doc.id);
+                    refundedKeys.push(t.docKey);
+                    freeQuoteKeys.push(t.docKey);
+                  } else if (doc && doc.title) {
+                    store.updateUnlockedItemTitle(mCtx.codes, t.docKey, doc.title);
+                  }
+                } else if (t.kind === 'post') {
+                  const doc = await getPost(t.id);
+                  const realTitle = String(doc.conception || `${doc.author || '练笔'}的作品` || '').trim();
+                  if (realTitle) store.updateUnlockedItemTitle(mCtx.codes, t.docKey, realTitle);
+                } else if (t.kind === 'topic') {
+                  const doc = await getTopic(t.id);
+                  const realTitle = String(doc.tags ? `作文题 · ${doc.tags}` : '').trim();
+                  if (realTitle) store.updateUnlockedItemTitle(mCtx.codes, t.docKey, realTitle);
+                } else if (t.kind === 'flashcard') {
+                  const fcId = Number(t.id);
+                  if (!Number.isFinite(fcId) || fcId <= 0) {
+                    const e404 = new Error('not_found');
+                    e404.code = 404;
+                    throw e404;
+                  }
+                  const fc = await getFeedWithCache(`fc:${fcId}`, () =>
+                    auth.callUpstreamH5('/api/content/flashCard/collection', {
+                      method: 'POST',
+                      body: { id: fcId },
+                      priority: false,
+                    })
+                  );
+                  const hasCards =
+                    fc &&
+                    ((Array.isArray(fc) && fc.length > 0) ||
+                      (Array.isArray(fc.list) && fc.list.length > 0) ||
+                      (Array.isArray(fc.cardList) && fc.cardList.length > 0) ||
+                      fc.id ||
+                      fc.title ||
+                      fc.name);
+                  if (!hasCards) {
+                    const e404 = new Error('not_found');
+                    e404.code = 404;
+                    throw e404;
+                  }
+                  const fcTitle = String(fc.title || fc.name || '').trim();
+                  if (fcTitle) store.updateUnlockedItemTitle(mCtx.codes, t.docKey, `速记闪卡 · ${fcTitle}`);
+                }
+              } catch (err) {
+                refundedKeys.push(t.docKey);
+                if (singleMode) singleVerifyErr = err;
+              }
+            }
+          });
+          await Promise.all(workers);
+        }
+
+        let finalCharged = resUnlock.charged;
+        let finalNewly = resUnlock.newlyUnlockedKeys || [];
+        let finalQuota = resUnlock.quota;
+        if (refundedKeys.length > 0) {
+          const refundedSet = new Set(refundedKeys);
+          store.refundInviteUnlockedItems(mCtx.codes, refundedKeys);
+          finalNewly = finalNewly.filter((k) => !refundedSet.has(k));
+          finalCharged = Math.max(0, finalCharged - refundedSet.size);
+          finalQuota = store.getInvitePoolStatus(mCtx.codes, { includeUnlockedKeys: true });
+        }
+
+        if (singleVerifyErr && finalNewly.length === 0 && freeQuoteKeys.length === 0) {
+          const safe = sanitizeError(singleVerifyErr);
+          return sendJson(req, res, safe.status, safe.body, { 'cache-control': 'private, no-store' });
+        }
+
+        if (finalCharged > 0) {
+          const allocSummary = (resUnlock.allocations || []).map((a) => `${a.code}:-${a.count}`).join(',');
+          store.logAudit({
+            ip,
+            actor: 'visitor',
+            event: 'invite_post_unlocked',
+            path: p,
+            status: 200,
+            detail: `${allocSummary || mCtx.code} [${finalNewly.slice(0, 6).join(',')}]`,
+          });
+        }
+        return sendJson(
+          req,
+          res,
+          200,
+          {
+            ok: true,
+            metered: true,
+            charged: finalCharged,
+            allocations: resUnlock.allocations || [],
+            newlyUnlockedKeys: finalNewly,
+            freeQuoteKeys,
+            inviteQuota: finalQuota,
+          },
+          { 'cache-control': 'private, no-store' }
+        );
       }
 
       const exp = settings.exposure || {};
@@ -2483,11 +3373,26 @@ const server = http.createServer(async (req, res) => {
       // --- Daily & Home ---
       if (p === '/api/v1/home-init') {
         requireFeature('home_daily');
+        const wantFresh = q.get('fresh') === '1';
+        const { todayCn, forceSync } = computeDailySyncRefresh(wantFresh);
         const [daily, extracts, hot] = await Promise.all([
-          getFeedWithCache('daily', () => auth.callUpstreamH5('/api/content/dailyRecommend/recommend', { method: 'GET', params: {} }), { ttlSec: 900 }).catch(() => null),
-          getFeedWithCache('daily:extracts', () => auth.callUpstreamH5('/api/content/dailyExtracts/list', { method: 'POST', body: {} }), { ttlSec: 1800 }).catch(() => []),
-          getFeedWithCache('daily:hot:1:12', () => auth.callUpstreamH5('/api/content/dailyRecommend/getHots', { method: 'GET', params: { pageNum: 1, pageSize: 12 } }), { ttlSec: 1200 }).catch(() => ({ hasMore: false, list: [] })),
+          getFeedWithCache(
+            'daily',
+            () => auth.callUpstreamH5('/api/content/dailyRecommend/recommend', { method: 'GET', params: {} }),
+            { ttlSec: 900, forceSyncRefresh: forceSync }
+          ).catch(() => null),
+          getFeedWithCache(
+            'daily:extracts',
+            () => auth.callUpstreamH5('/api/content/dailyExtracts/list', { method: 'POST', body: {} }),
+            { ttlSec: 1800, forceSyncRefresh: forceSync }
+          ).catch(() => []),
+          getFeedWithCache(
+            'daily:hot:1:12',
+            () => auth.callUpstreamH5('/api/content/dailyRecommend/getHots', { method: 'GET', params: { pageNum: 1, pageSize: 12 } }),
+            { ttlSec: 1200, forceSyncRefresh: forceSync }
+          ).catch(() => ({ hasMore: false, list: [] })),
         ]);
+        hydrateDailySentenceIdsFromCache();
         let finalDaily = daily;
         let isLocalFallback = false;
         if (!finalDaily) {
@@ -2516,8 +3421,18 @@ const server = http.createServer(async (req, res) => {
             isLocalFallback = true;
           }
         }
-        const cacheHdr = isLocalFallback ? { 'cache-control': 'no-store' } : apiCacheHeaders(settings, 120, 300);
-        return sendJson(req, res, 200, { daily: finalDaily, extracts: Array.isArray(extracts) ? extracts : [], hot }, cacheHdr);
+        const postLatestDs = getLatestDailyScheduleDateStr(finalDaily);
+        const cacheHdr =
+          isLocalFallback || wantFresh || (postLatestDs && postLatestDs < todayCn)
+            ? { 'cache-control': 'private, no-store' }
+            : feedHdr(120, 300);
+        return sendJson(
+          req,
+          res,
+          200,
+          { daily: wrapFeed(finalDaily), extracts: Array.isArray(extracts) ? extracts : [], hot: wrapFeed(hot) },
+          cacheHdr
+        );
       }
       if (p === '/api/v1/daily/stream') {
         requireFeature('home_daily');
@@ -2578,12 +3493,21 @@ const server = http.createServer(async (req, res) => {
           },
           { ttlSec: 1800 }
         );
-        return sendJson(req, res, 200, data, apiCacheHeaders(settings, 180, 600));
+        return sendJson(req, res, 200, wrapFeed(data), feedHdr(180, 600));
       }
       if (p === '/api/v1/daily') {
         requireFeature('home_daily');
-        const data = await getFeedWithCache('daily', () => auth.callUpstreamH5('/api/content/dailyRecommend/recommend', { method: 'GET', params: {} }), { ttlSec: 900 });
-        return sendJson(req, res, 200, data, apiCacheHeaders(settings, 120, 300));
+        const wantFresh = q.get('fresh') === '1';
+        const { todayCn, forceSync } = computeDailySyncRefresh(wantFresh);
+        const data = await getFeedWithCache(
+          'daily',
+          () => auth.callUpstreamH5('/api/content/dailyRecommend/recommend', { method: 'GET', params: {} }),
+          { ttlSec: 900, forceSyncRefresh: forceSync }
+        );
+        hydrateDailySentenceIdsFromCache();
+        const postLatestDs = getLatestDailyScheduleDateStr(data);
+        const hdr = wantFresh || (postLatestDs && postLatestDs < todayCn) ? { 'cache-control': 'private, no-store' } : feedHdr(120, 300);
+        return sendJson(req, res, 200, wrapFeed(data), hdr);
       }
       if (p === '/api/v1/daily/by-date') {
         requireFeature('home_daily');
@@ -2591,12 +3515,30 @@ const server = http.createServer(async (req, res) => {
         if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
           return sendJson(req, res, 400, { error: 'bad_param', message: '日期格式应为 YYYY-MM-DD' });
         }
+        const todayCn = toChinaDateStr(Date.now());
+        if (date === todayCn) {
+          const { forceSync } = computeDailySyncRefresh(q.get('fresh') === '1');
+          if (forceSync) {
+            await getFeedWithCache(
+              'daily',
+              () => auth.callUpstreamH5('/api/content/dailyRecommend/recommend', { method: 'GET', params: {} }),
+              { ttlSec: 900, forceSyncRefresh: true }
+            ).catch(() => null);
+            hydrateDailySentenceIdsFromCache();
+          }
+        }
         // Check 6-day cached schedule first (matching Asia/Shanghai UTC+8 calendar day!)
         const dailyHit = store.getFeedCache('daily', true);
         if (dailyHit.hit && dailyHit.data && Array.isArray(dailyHit.data.scheduleList)) {
           const matched = dailyHit.data.scheduleList.find((d) => toChinaDateStr(d.scheduleDate) === date);
           if (matched) {
-            return sendJson(req, res, 200, sanitizeOut({ ...matched, date, source: 'daily' }), apiCacheHeaders(settings, 300, 600));
+            return sendJson(
+              req,
+              res,
+              200,
+              wrapFeed(sanitizeOut({ ...matched, date, source: 'daily' })),
+              date === todayCn ? { 'cache-control': 'private, no-store' } : feedHdr(300, 600)
+            );
           }
         }
         const data = await getFeedWithCache(
@@ -2635,9 +3577,9 @@ const server = http.createServer(async (req, res) => {
               totalCount: articles.length,
             };
           },
-          { ttlSec: 86400 }
+          { ttlSec: date === todayCn ? 120 : 86400, forceSyncRefresh: date === todayCn }
         );
-        return sendJson(req, res, 200, data, apiCacheHeaders(settings, 600, 1800));
+        return sendJson(req, res, 200, wrapFeed(data), date === todayCn ? { 'cache-control': 'private, no-store' } : feedHdr(600, 1800));
       }
       if (p === '/api/v1/daily/hot') {
         requireFeature('home_daily');
@@ -2646,7 +3588,7 @@ const server = http.createServer(async (req, res) => {
         const data = await getFeedWithCache(`daily:hot:${pageNum}:${pageSize}`, () =>
           auth.callUpstreamH5('/api/content/dailyRecommend/getHots', { method: 'GET', params: { pageNum, pageSize } })
         );
-        return sendJson(req, res, 200, data);
+        return sendJson(req, res, 200, wrapFeed(data), feedHdr(120, 300));
       }
       if (p === '/api/v1/daily/extracts') {
         requireFeature('home_daily');
@@ -2773,7 +3715,7 @@ const server = http.createServer(async (req, res) => {
           },
           { ttlSec: 1800 }
         );
-        return sendJson(req, res, 200, data, apiCacheHeaders(settings, 180, 600));
+        return sendJson(req, res, 200, wrapFeed(data), feedHdr(180, 600));
       }
       if (p === '/api/v1/discover') {
         requireFeature('discover');
@@ -2785,7 +3727,7 @@ const server = http.createServer(async (req, res) => {
           ]);
           return { channels: (channels && channels.list) || channels, searchPage, materialTabs };
         });
-        return sendJson(req, res, 200, data, apiCacheHeaders(settings, 300, 1800));
+        return sendJson(req, res, 200, data, feedHdr(300, 1800));
       }
 
       // --- Fanwen ---
@@ -2805,7 +3747,7 @@ const server = http.createServer(async (req, res) => {
             const hasMore = Boolean(resSearch && (resSearch.hasMore || Number(resSearch.pageNum || 1) < Number(resSearch.pages || 1)));
             return { tabId, grade: '3', pageData: { hasMore, list } };
           });
-          return sendJson(req, res, 200, data, apiCacheHeaders(settings, 300, 1800));
+          return sendJson(req, res, 200, wrapFeed(data), feedHdr(300, 1800));
         }
         const params = { tabId, filter, pageNo };
         if (grade === '1' || grade === '2') params.grade = grade;
@@ -2813,12 +3755,12 @@ const server = http.createServer(async (req, res) => {
         const data = await getFeedWithCache(cacheKey, () =>
           auth.callUpstreamNative('/content/modelSource/compositeQuery', { params, priority: true })
         );
-        return sendJson(req, res, 200, data, apiCacheHeaders(settings, 300, 1800));
+        return sendJson(req, res, 200, wrapFeed(data), feedHdr(300, 1800));
       }
       if (p === '/api/v1/fanwen/tabs') {
         requireFeature('fanwen');
         const data = await getFeedWithCache('fw:tabs', () => auth.callUpstreamH5('/api/content/kingkong/materialTabs', { method: 'GET', params: {} }));
-        return sendJson(req, res, 200, data, apiCacheHeaders(settings, 600, 3600));
+        return sendJson(req, res, 200, data, feedHdr(600, 3600));
       }
       if (p === '/api/v1/fanwen/list') {
         requireFeature('fanwen');
@@ -2831,7 +3773,7 @@ const server = http.createServer(async (req, res) => {
         const apiPath = map[source];
         if (!apiPath) return sendJson(req, res, 400, { error: 'bad_source' });
         const data = await getFeedWithCache(`fw:list:${source}`, () => auth.callUpstreamH5(apiPath, { method: 'GET', params: {} }));
-        return sendJson(req, res, 200, data, apiCacheHeaders(settings, 300, 1800));
+        return sendJson(req, res, 200, wrapFeed(data), feedHdr(300, 1800));
       }
       if (p === '/api/v1/fanwen/material') {
         requireFeature('discover');
@@ -2841,7 +3783,7 @@ const server = http.createServer(async (req, res) => {
         const data = await getFeedWithCache(`fw:mat:${requestCode}:${pageNum}:${pageSize}`, () =>
           auth.callUpstreamH5('/api/content/kingkong/materialArticleContentList', { method: 'GET', params: { requestCode, pageNum, pageSize } })
         );
-        return sendJson(req, res, 200, data, apiCacheHeaders(settings, 300, 1800));
+        return sendJson(req, res, 200, wrapFeed(data), feedHdr(300, 1800));
       }
       if (p === '/api/v1/fanwen/search') {
         requireFeature('search');
@@ -2852,7 +3794,7 @@ const server = http.createServer(async (req, res) => {
         const data = await getFeedWithCache(`fw:s:${word}:${pageNum}:${pageSize}`, () =>
           auth.callUpstreamH5('/api/content/modelSource/searchV2', { method: 'GET', params: { word, pageNum, pageSize }, priority: true })
         );
-        return sendJson(req, res, 200, data, apiCacheHeaders(settings, 180, 900));
+        return sendJson(req, res, 200, wrapFeed(data), feedHdr(180, 900));
       }
 
       // --- Search (Upstream + Local Archive Instant Search) ---
@@ -2866,7 +3808,7 @@ const server = http.createServer(async (req, res) => {
         const data = await getFeedWithCache(`s:${word}:${type}:${pageNum}:${pageSize}`, () =>
           auth.callUpstreamH5('/api/content/article/search', { method: 'POST', body: { word, type, pageNum, pageSize }, priority: true })
         );
-        return sendJson(req, res, 200, data, apiCacheHeaders(settings, 180, 900));
+        return sendJson(req, res, 200, wrapFeed(data), feedHdr(180, 900));
       }
       if (p === '/api/v1/search3') {
         requireFeature('search');
@@ -2878,7 +3820,7 @@ const server = http.createServer(async (req, res) => {
         const data = await getFeedWithCache(`s3:${word}:${type}:${pageNum}:${pageSize}`, () =>
           auth.callUpstreamH5('/api/content/composite/search3', { method: 'GET', params: { word, type, pageNum, pageSize }, priority: true })
         );
-        return sendJson(req, res, 200, data, apiCacheHeaders(settings, 180, 900));
+        return sendJson(req, res, 200, wrapFeed(data), feedHdr(180, 900));
       }
       if (p === '/api/v1/posts/search') {
         requireFeature('search');
@@ -2889,19 +3831,38 @@ const server = http.createServer(async (req, res) => {
         const data = await getFeedWithCache(`ps:${word}:${pageNum}:${pageSize}`, () =>
           auth.callUpstreamH5('/api/content/paragraph/search3', { method: 'GET', params: { word, pageNum, pageSize }, priority: true })
         );
-        return sendJson(req, res, 200, data, apiCacheHeaders(settings, 180, 900));
+        return sendJson(req, res, 200, wrapFeed(data), feedHdr(180, 900));
       }
       if (p === '/api/v1/archive/search') {
         requireFeature('local_archive_search');
         const kw = String(q.get('q') || q.get('word') || '').trim();
         const kind = String(q.get('kind') || '').trim();
-        if (!kw) return sendJson(req, res, 200, sanitizeOut(store.listArchive({ kind, limit: q.get('limit') || 20, offset: q.get('offset') || 0 })));
-        const out = store.searchArchive(kw, { kind, limit: q.get('limit') || 20, offset: q.get('offset') || 0 });
-        return sendJson(req, res, 200, sanitizeOut({ ok: true, ...out }));
+        if (!kw) {
+          const listOut = store.listArchive({
+            kind,
+            limit: q.get('limit') || 20,
+            offset: q.get('offset') || 0,
+            meteredUnlockedSet: mCtx.metered ? mCtx.unlockedSet : null,
+          });
+          return sendJson(req, res, 200, wrapFeed(sanitizeOut(listOut)), feedHdr(60, 180));
+        }
+        const out = store.searchArchive(kw, {
+          kind,
+          limit: q.get('limit') || 20,
+          offset: q.get('offset') || 0,
+          meteredUnlockedSet: mCtx.metered ? mCtx.unlockedSet : null,
+        });
+        return sendJson(req, res, 200, wrapFeed(sanitizeOut({ ok: true, ...out })), feedHdr(60, 180));
       }
       if (p === '/api/v1/archive/recent') {
         requireFeature('local_archive_search');
-        return sendJson(req, res, 200, sanitizeOut(store.listArchive({ kind: q.get('kind') || '', limit: q.get('limit') || 24, offset: q.get('offset') || 0 })));
+        const listOut = store.listArchive({
+          kind: q.get('kind') || '',
+          limit: q.get('limit') || 24,
+          offset: q.get('offset') || 0,
+          meteredUnlockedSet: mCtx.metered ? mCtx.unlockedSet : null,
+        });
+        return sendJson(req, res, 200, wrapFeed(sanitizeOut(listOut)), feedHdr(60, 180));
       }
       if (p === '/api/v1/search/facets' && req.method === 'GET') {
         if (!exp.search && !exp.local_archive_search) requireFeature('search');
@@ -3020,7 +3981,7 @@ const server = http.createServer(async (req, res) => {
               hasImages: Boolean(item.hasImages || doc.has_images),
               hasNotes: Boolean(item.hasNotes || doc.has_notes),
               hasAudio: Boolean(item.hasAudio || doc.has_audio),
-              isQuote: Boolean(item.isQuote || doc.is_quote),
+              isQuote: Boolean(doc.is_quote),
               isModelEssay: Boolean(item.isModelEssay || doc.is_model_essay),
               hotScore: Math.max(item.hotScore || 0, doc.hot_score || 0),
               praiseCount: Math.max(item.praiseCount || 0, doc.praise_count || 0),
@@ -3117,7 +4078,7 @@ const server = http.createServer(async (req, res) => {
           const rawContent = String(a.content || '').replace(/<[^>]+>/g, '').trim();
           const cats = extractTagsList('', a);
           const parsedT = parseQuoteTitle(a.title || '', { coverPic: cover, wordCount: Number(a.wordCount || 0) });
-          const isQuote = Boolean(
+          const looksQuoteCat = Boolean(
             !cover &&
               (parsedT.isQuote ||
                 channel === 'quote' ||
@@ -3128,12 +4089,24 @@ const server = http.createServer(async (req, res) => {
               a.isModelEssay ||
               cats.some((c) => /范文|议论文|记叙文/.test(c))
           );
-          const subKind = isQuote ? 'quote' : isModel ? 'fanwen' : 'article';
           const readNum = Number(a.readCount || a.readNum || 0) || 0;
           const concern = Number(a.concernCount || 0) || 0;
+          const rawBodyLen = rawContent.replace(/\s+/g, '').length;
           const estWords =
             Number(a.wordCount || 0) ||
-            (isQuote ? (parsedT.inlineText || String(a.title || '')).length : rawContent.replace(/\s+/g, '').length);
+            rawBodyLen ||
+            (parsedT.isQuote ? (parsedT.inlineText || String(a.title || '')).length : 0);
+          const isQuote = Boolean(
+            !isModel &&
+              isFreeShortQuoteObj({
+                ...a,
+                coverPic: cover,
+                isModelEssay: isModel ? 1 : 0,
+                text: rawContent,
+                wordCount: estWords,
+              })
+          );
+          const subKind = isQuote || looksQuoteCat ? 'quote' : isModel ? 'fanwen' : 'article';
           return enrichFromLocal(
             {
               uid: `article:${a.id}`,
@@ -3169,7 +4142,10 @@ const server = http.createServer(async (req, res) => {
 
         // 1. Local SQLite archive pool (in 'local' or 'hybrid' mode)
         if (effectiveSource === 'local' || effectiveSource === 'hybrid') {
-          const localRes = store.advancedSearchArchive({ ...spec, page: 1, size: 500 });
+          const localRes = store.advancedSearchArchive(
+            { ...spec, page: 1, size: 500 },
+            { meteredUnlockedSet: mCtx.metered ? mCtx.unlockedSet : null }
+          );
           for (const h of localRes.allHits || localRes.hits || []) {
             const doc = store.docs.get(h.uid);
             mergeCandidate(h, doc ? doc.plain_text : h.snippet);
@@ -3177,10 +4153,14 @@ const server = http.createServer(async (req, res) => {
         }
 
         // 2. Direct ID fetch when user explicitly queries id:xxxx in online/hybrid mode
+        //    (block arbitrary unpurchased upstream ID probing for metered visitors)
         if (spec.ids.length > 0 && effectiveSource !== 'local') {
           await Promise.all(
             spec.ids.slice(0, 5).map(async (targetId) => {
               if (store.docs.has(`article:${targetId}`) || store.docs.has(`post:${targetId}`) || store.docs.has(`topic:${targetId}`)) {
+                return;
+              }
+              if (mCtx.metered && !mCtx.unlockedSet.has(`article:${targetId}`)) {
                 return;
               }
               try {
@@ -3196,110 +4176,125 @@ const server = http.createServer(async (req, res) => {
 
         // 3. Bounded upstream multi-channel fan-out when online/hybrid & seedWord present
         if ((effectiveSource === 'online' || effectiveSource === 'hybrid') && seedWord) {
-          const wantAll = spec.kinds.length === 0;
-          const maxUpPage = Math.min(Math.max(1, spec.page), 2);
-          const taskFns = [];
-          const fetchPageList = async (ch, fn) => {
-            try {
-              const resObj = await fn();
-              const arr = (resObj && resObj.list) || [];
-              arr.forEach((row, idx) => {
-                const norm = normalizeUpstreamRow(row, ch, idx);
-                if (norm) mergeCandidate(norm.item, norm.fullBody);
-              });
-            } catch {}
-          };
-
-          for (let upPage = 1; upPage <= maxUpPage; upPage++) {
-            const pNo = upPage;
-            if (wantAll || spec.kinds.includes('article') || spec.kinds.includes('quote')) {
-              taskFns.push(() =>
-                fetchPageList('composite', () =>
-                  getFeedWithCache(`adv:s3:${seedWord}:${pNo}`, () =>
-                    auth.callUpstreamH5('/api/content/composite/search3', {
-                      method: 'GET',
-                      params: { word: seedWord, type: 2, pageNum: pNo, pageSize: 24 },
-                      priority: true,
-                    })
-                  )
-                )
-              );
-            }
-            if (wantAll || spec.kinds.includes('article')) {
-              taskFns.push(() =>
-                fetchPageList('material', () =>
-                  getFeedWithCache(`adv:mat:${seedWord}:${pNo}`, () =>
-                    auth.callUpstreamH5('/api/content/article/search', {
-                      method: 'POST',
-                      body: { word: seedWord, type: 2, pageNum: pNo, pageSize: 24 },
-                      priority: true,
-                    })
-                  )
-                )
-              );
-            }
-            if (wantAll || spec.kinds.includes('quote')) {
-              taskFns.push(() =>
-                fetchPageList('quote', () =>
-                  getFeedWithCache(`adv:quo:${seedWord}:${pNo}`, () =>
-                    auth.callUpstreamH5('/api/content/article/search', {
-                      method: 'POST',
-                      body: { word: seedWord, type: 1, pageNum: pNo, pageSize: 20 },
-                      priority: true,
-                    })
-                  )
-                )
-              );
-            }
-            if (wantAll || spec.kinds.includes('fanwen') || spec.kinds.includes('topic')) {
-              taskFns.push(() =>
-                fetchPageList('fanwen', () =>
-                  getFeedWithCache(`adv:fw:${seedWord}:${pNo}`, () =>
-                    auth.callUpstreamH5('/api/content/modelSource/searchV2', {
-                      method: 'GET',
-                      params: { word: seedWord, pageNum: pNo, pageSize: 24 },
-                      priority: true,
-                    })
-                  )
-                )
-              );
-            }
-            if (wantAll || spec.kinds.includes('post')) {
-              taskFns.push(() =>
-                fetchPageList('post', () =>
-                  getFeedWithCache(`adv:post:${seedWord}:${pNo}`, () =>
-                    auth.callUpstreamH5('/api/content/paragraph/search3', {
-                      method: 'GET',
-                      params: { word: seedWord, pageNum: pNo, pageSize: 20 },
-                      priority: true,
-                    })
-                  )
-                )
-              );
-            }
+          let allowOnlineFanout = true;
+          if (mCtx.metered) {
+            const advRl = security.checkRateLimit(`adv_search:${ip}`, 15, 60 * 1000);
+            if (!advRl.ok) allowOnlineFanout = false;
           }
-          // Bound upstream fan-out concurrency to 3 workers to prevent burst throttling
-          let cursor = 0;
-          const workerCount = Math.min(3, taskFns.length);
-          await Promise.all(
-            Array.from({ length: workerCount }, async () => {
-              while (cursor < taskFns.length) {
-                const fn = taskFns[cursor++];
-                await fn();
+          if (allowOnlineFanout) {
+            const wantAll = spec.kinds.length === 0;
+            const maxUpPage = mCtx.metered ? 1 : Math.min(Math.max(1, spec.page), 2);
+            const upPriority = !mCtx.metered;
+            const taskFns = [];
+            const fetchPageList = async (ch, fn) => {
+              try {
+                const resObj = await fn();
+                const arr = (resObj && resObj.list) || [];
+                arr.forEach((row, idx) => {
+                  const norm = normalizeUpstreamRow(row, ch, idx);
+                  if (norm) mergeCandidate(norm.item, norm.fullBody);
+                });
+              } catch {}
+            };
+
+            for (let upPage = 1; upPage <= maxUpPage; upPage++) {
+              const pNo = upPage;
+              if (wantAll || spec.kinds.includes('article') || spec.kinds.includes('quote')) {
+                taskFns.push(() =>
+                  fetchPageList('composite', () =>
+                    getFeedWithCache(`adv:s3:${seedWord}:${pNo}`, () =>
+                      auth.callUpstreamH5('/api/content/composite/search3', {
+                        method: 'GET',
+                        params: { word: seedWord, type: 2, pageNum: pNo, pageSize: 24 },
+                        priority: upPriority,
+                      })
+                    )
+                  )
+                );
               }
-            })
-          );
+              if (wantAll || spec.kinds.includes('article')) {
+                taskFns.push(() =>
+                  fetchPageList('material', () =>
+                    getFeedWithCache(`adv:mat:${seedWord}:${pNo}`, () =>
+                      auth.callUpstreamH5('/api/content/article/search', {
+                        method: 'POST',
+                        body: { word: seedWord, type: 2, pageNum: pNo, pageSize: 24 },
+                        priority: upPriority,
+                      })
+                    )
+                  )
+                );
+              }
+              if (wantAll || spec.kinds.includes('quote')) {
+                taskFns.push(() =>
+                  fetchPageList('quote', () =>
+                    getFeedWithCache(`adv:quo:${seedWord}:${pNo}`, () =>
+                      auth.callUpstreamH5('/api/content/article/search', {
+                        method: 'POST',
+                        body: { word: seedWord, type: 1, pageNum: pNo, pageSize: 20 },
+                        priority: upPriority,
+                      })
+                    )
+                  )
+                );
+              }
+              if (wantAll || spec.kinds.includes('fanwen') || spec.kinds.includes('topic')) {
+                taskFns.push(() =>
+                  fetchPageList('fanwen', () =>
+                    getFeedWithCache(`adv:fw:${seedWord}:${pNo}`, () =>
+                      auth.callUpstreamH5('/api/content/modelSource/searchV2', {
+                        method: 'GET',
+                        params: { word: seedWord, pageNum: pNo, pageSize: 24 },
+                        priority: upPriority,
+                      })
+                    )
+                  )
+                );
+              }
+              if (wantAll || spec.kinds.includes('post')) {
+                taskFns.push(() =>
+                  fetchPageList('post', () =>
+                    getFeedWithCache(`adv:post:${seedWord}:${pNo}`, () =>
+                      auth.callUpstreamH5('/api/content/paragraph/search3', {
+                        method: 'GET',
+                        params: { word: seedWord, pageNum: pNo, pageSize: 20 },
+                        priority: upPriority,
+                      })
+                    )
+                  )
+                );
+              }
+            }
+            // Bound upstream fan-out concurrency to prevent burst throttling
+            let cursor = 0;
+            const workerCount = Math.min(mCtx.metered ? 2 : 3, taskFns.length);
+            await Promise.all(
+              Array.from({ length: workerCount }, async () => {
+                while (cursor < taskFns.length) {
+                  const fn = taskFns[cursor++];
+                  await fn();
+                }
+              })
+            );
+          }
         }
 
-        // 4. Unified complex filter + sort + paginate
+        // 4. Unified complex filter + sort + paginate (block body/regex oracle against unpurchased items in metered mode)
         const matched = [];
         for (const { item, fullBody } of candidateMap.values()) {
-          if (!evaluateAdvancedFilter(item, fullBody, spec)) continue;
+          const lockedForMetered =
+            mCtx.metered &&
+            !(item.kind === 'article' && (item.isQuote || isFreeShortQuoteObj(item))) &&
+            !mCtx.unlockedSet.has(item.uid);
+          const evalBody = lockedForMetered
+            ? `${item.title || ''} ${item.subtitle || ''} ${String(fullBody || '').slice(0, 48)}`
+            : fullBody;
+          if (!evaluateAdvancedFilter(item, evalBody, spec)) continue;
           matched.push(item);
         }
         const sorted = sortSearchHits(matched, spec.sort);
         const off = (spec.page - 1) * spec.size;
-        const pageList = sanitizeOut(sorted.slice(off, off + spec.size));
+        const pageList = wrapFeed(sanitizeOut(sorted.slice(off, off + spec.size)));
 
         return sendJson(
           req,
@@ -3316,27 +4311,178 @@ const server = http.createServer(async (req, res) => {
             took: Date.now() - t0,
             list: pageList,
           },
-          apiCacheHeaders(settings, 30, 120)
+          feedHdr(30, 120)
         );
       }
 
-      // --- Articles & Audio (exports run 100% client-side) ---
+      // --- Articles & Audio (exports run 100% client-side; authoritative metered invite enforcement with zero upstream pre-fetch) ---
       const mArt = p.match(/^\/api\/v1\/article\/([^/]+)(\/(audio))?$/);
       if (mArt) {
         requireFeature('article_detail');
         const id = decodeURIComponent(mArt[1]);
         const sub = mArt[3];
+        const { numeric } = resolveNumericId(id);
         if (sub === 'audio') {
           if (!exp.audio_tts && !exp.single_download && !exp.batch_download) {
             requireFeature('audio_tts');
           }
+          if (mCtx.metered) {
+            if (store.isIdBlacklisted('article', numeric)) {
+              return sendJson(req, res, 404, { error: 'not_found', message: '内容不存在或已下线' });
+            }
+            hydrateDailySentenceIdsFromCache();
+            let allowed = mCtx.unlockedSet.has(`article:${numeric}`) || knownSentenceIds.has(numeric);
+            if (!allowed) {
+              const cachedArt = store.getArchiveDoc('article', numeric);
+              if (cachedArt && isFreeShortQuoteObj(cachedArt)) {
+                allowed = true;
+              }
+            }
+            if (!allowed) {
+              return sendJson(
+                req,
+                res,
+                402,
+                {
+                  error: 'post_locked',
+                  message: '请先购买本帖访问权后再收听或下载官方音频',
+                  locked: true,
+                  kind: 'article',
+                  id: numeric,
+                  quota: store.getInvitePoolStatus(mCtx.codes),
+                },
+                { 'cache-control': 'private, no-store' }
+              );
+            }
+            const audio = await getArticleAudio(numeric);
+            if (audio && audio.available && audio.url) {
+              const sig = signAudioAccess(numeric, audio.url);
+              return sendJson(
+                req,
+                res,
+                200,
+                {
+                  ...audio,
+                  url: `/api/v1/audio-stream?url=${encodeURIComponent(audio.url)}&aid=${encodeURIComponent(numeric)}&sig=${encodeURIComponent(sig)}`,
+                },
+                { 'cache-control': 'private, no-store' }
+              );
+            }
+            return sendJson(req, res, 200, audio, { 'cache-control': 'private, no-store' });
+          }
           return sendJson(req, res, 200, await getArticleAudio(id), apiCacheHeaders(settings, 600, 3600));
+        }
+
+        if (mCtx.metered) {
+          if (store.isIdBlacklisted('article', numeric)) {
+            return sendJson(req, res, 404, { error: 'not_found', message: '内容不存在或已下线' });
+          }
+          hydrateDailySentenceIdsFromCache();
+          const isUnlocked = mCtx.unlockedSet.has(`article:${numeric}`);
+          const isDailySentence = knownSentenceIds.has(numeric);
+          if (!isUnlocked && !isDailySentence) {
+            const cachedDoc = store.getArchiveDoc('article', numeric);
+            if (cachedDoc) {
+              assertTextNotBlacklisted([cachedDoc.title, cachedDoc.subtitle, cachedDoc.text]);
+              if (!isFreeShortQuoteObj(cachedDoc)) {
+                return sendJson(
+                  req,
+                  res,
+                  402,
+                  {
+                    error: 'post_locked',
+                    message: '该帖需消耗 1 篇浏览额度购买访问权后查看',
+                    locked: true,
+                    kind: 'article',
+                    id: String(cachedDoc.id || numeric),
+                    meta: {
+                      id: String(cachedDoc.id || numeric),
+                      title: cachedDoc.title || '',
+                      subtitle: cachedDoc.subtitle || '',
+                      author: cachedDoc.author || '纸条君',
+                      date: cachedDoc.date || 0,
+                      coverPic: cachedDoc.coverPic || '',
+                      categories: cachedDoc.categories || { primary: [], secondary: [] },
+                      grades: cachedDoc.grades || '',
+                      wordCount: Number(cachedDoc.wordCount || 0),
+                    },
+                    quota: store.getInvitePoolStatus(mCtx.codes),
+                  },
+                  { 'cache-control': 'private, no-store' }
+                );
+              }
+            } else if (!knownQuoteCandidateIds.has(numeric)) {
+              // Unknown uncached & unpurchased article: reject locally with ZERO upstream VIP requests!
+              return sendJson(
+                req,
+                res,
+                402,
+                {
+                  error: 'post_locked',
+                  message: '该帖需消耗 1 篇浏览额度购买访问权后查看',
+                  locked: true,
+                  kind: 'article',
+                  id: String(numeric),
+                  meta: {
+                    id: String(numeric),
+                    title: '',
+                    subtitle: '',
+                    author: '纸条君',
+                    date: 0,
+                    coverPic: '',
+                    categories: { primary: [], secondary: [] },
+                    grades: '',
+                    wordCount: 0,
+                  },
+                  quota: store.getInvitePoolStatus(mCtx.codes),
+                },
+                { 'cache-control': 'private, no-store' }
+              );
+            }
+          }
+          const detail = await getArticle(id);
+          const isFree = isDailySentence || isFreeShortQuoteObj(detail);
+          if (!isFree && !isUnlocked) {
+            knownQuoteCandidateIds.delete(numeric);
+            return sendJson(
+              req,
+              res,
+              402,
+              {
+                error: 'post_locked',
+                message: '该帖需消耗 1 篇浏览额度购买访问权后查看',
+                locked: true,
+                kind: 'article',
+                id: String(detail.id),
+                meta: {
+                  id: String(detail.id),
+                  title: detail.title || '',
+                  subtitle: detail.subtitle || '',
+                  author: detail.author || '纸条君',
+                  date: detail.date || 0,
+                  coverPic: detail.coverPic || '',
+                  categories: detail.categories || { primary: [], secondary: [] },
+                  grades: detail.grades || '',
+                  wordCount: Number(detail.wordCount || 0),
+                },
+                quota: store.getInvitePoolStatus(mCtx.codes),
+              },
+              { 'cache-control': 'private, no-store' }
+            );
+          }
+          return sendJson(
+            req,
+            res,
+            200,
+            { ...detail, _access: { unlocked: isUnlocked, freeQuote: isFree } },
+            { 'cache-control': 'private, no-store' }
+          );
         }
         const detail = await getArticle(id);
         return sendJson(req, res, 200, detail, apiCacheHeaders(settings, 300, 900));
       }
 
-      // --- Community Posts & Comments (Read-Only) ---
+      // --- Community Posts & Comments (Read-Only; zero upstream pre-fetch when locked) ---
       const mPost = p.match(/^\/api\/v1\/post\/([^/]+)(\/(comments))?$/);
       if (mPost) {
         requireFeature('post_detail');
@@ -3344,22 +4490,102 @@ const server = http.createServer(async (req, res) => {
         const sub = mPost[3];
         if (sub === 'comments') {
           requireFeature('comments_readonly');
+          if (mCtx.metered && !mCtx.unlockedSet.has(`post:${pid}`)) {
+            return sendJson(
+              req,
+              res,
+              402,
+              {
+                error: 'post_locked',
+                message: '请先购买该练笔帖访问权后再查看评论',
+                locked: true,
+                kind: 'post',
+                id: pid,
+                quota: store.getInvitePoolStatus(mCtx.codes),
+              },
+              { 'cache-control': 'private, no-store' }
+            );
+          }
           const pageNum = clampInt(q.get('page'), 1, 1, 200);
           const data = await getFeedWithCache(`post:cmt:${pid}:${pageNum}`, () =>
             auth.callUpstreamH5('/api/behavior/comment/list', { method: 'POST', body: { paragraphId: Number(pid), pageNum, pageSize: 20 } })
           );
-          return sendJson(req, res, 200, data, apiCacheHeaders(settings, 180, 900));
+          return sendJson(req, res, 200, data, feedHdr(180, 900));
+        }
+        if (mCtx.metered && !mCtx.unlockedSet.has(`post:${pid}`)) {
+          if (store.isIdBlacklisted('post', pid)) {
+            return sendJson(req, res, 404, { error: 'not_found', message: '内容不存在或已下线' });
+          }
+          const cachedPost = store.getArchiveDoc('post', pid);
+          if (cachedPost) {
+            assertTextNotBlacklisted([cachedPost.conception, cachedPost.text, cachedPost.content, cachedPost.author]);
+          }
+          return sendJson(
+            req,
+            res,
+            402,
+            {
+              error: 'post_locked',
+              message: '该练笔帖需消耗 1 篇浏览额度购买访问权后查看',
+              locked: true,
+              kind: 'post',
+              id: String((cachedPost && cachedPost.id) || pid),
+              meta: {
+                id: String((cachedPost && cachedPost.id) || pid),
+                author: (cachedPost && cachedPost.author) || '纸条社区',
+                conception: (cachedPost && cachedPost.conception) || '',
+                circle: (cachedPost && cachedPost.circle) || null,
+                createTime: (cachedPost && cachedPost.createTime) || 0,
+                wordCount: cachedPost ? String(cachedPost.text || '').replace(/\s+/g, '').length : 0,
+              },
+              quota: store.getInvitePoolStatus(mCtx.codes),
+            },
+            { 'cache-control': 'private, no-store' }
+          );
         }
         const post = await getPost(pid);
-        return sendJson(req, res, 200, post, apiCacheHeaders(settings, 300, 900));
+        return sendJson(req, res, 200, post, feedHdr(300, 900));
       }
 
-      // --- Exam Topics ---
+      // --- Exam Topics (zero upstream pre-fetch when locked) ---
       const mTop = p.match(/^\/api\/v1\/topic\/(\d+)$/);
       if (mTop) {
         requireFeature('topic_detail');
-        const topic = await getTopic(mTop[1]);
-        return sendJson(req, res, 200, topic, apiCacheHeaders(settings, 300, 900));
+        const tid = mTop[1];
+        if (mCtx.metered && !mCtx.unlockedSet.has(`topic:${tid}`)) {
+          if (store.isIdBlacklisted('topic', tid)) {
+            return sendJson(req, res, 404, { error: 'not_found', message: '内容不存在或已下线' });
+          }
+          const cachedTopic = store.getArchiveDoc('topic', tid);
+          if (cachedTopic) {
+            assertTextNotBlacklisted([cachedTopic.tags, cachedTopic.topic, cachedTopic.aiAnalysis]);
+          }
+          return sendJson(
+            req,
+            res,
+            402,
+            {
+              error: 'post_locked',
+              message: '该真题解析与范文需消耗 1 篇浏览额度购买访问权后查看',
+              locked: true,
+              kind: 'topic',
+              id: String((cachedTopic && cachedTopic.id) || tid),
+              meta: {
+                id: String((cachedTopic && cachedTopic.id) || tid),
+                tags: (cachedTopic && cachedTopic.tags) || '',
+                grades: (cachedTopic && cachedTopic.grades) || '',
+                topic: cachedTopic ? truncPreview(cachedTopic.topic || '', 140) : '',
+                exampleNum: cachedTopic
+                  ? (Array.isArray(cachedTopic.linkArticles) ? cachedTopic.linkArticles.length : 0) || (cachedTopic.aiExample ? 1 : 0)
+                  : 0,
+              },
+              quota: store.getInvitePoolStatus(mCtx.codes),
+            },
+            { 'cache-control': 'private, no-store' }
+          );
+        }
+        const topic = await getTopic(tid);
+        return sendJson(req, res, 200, topic, feedHdr(300, 900));
       }
 
       // --- Collections, Monthly, Plans, Learning Guide, Flashcards ---
@@ -3398,7 +4624,7 @@ const server = http.createServer(async (req, res) => {
           const data = await getFeedWithCache(`col:c:${numeric}:${pageNo}`, () =>
             auth.callUpstreamH5('/api/content/seminar/getSeminarContentList', { method: 'GET', params: { seminarId: numeric, pageNo }, priority: true })
           );
-          return sendJson(req, res, 200, data, apiCacheHeaders(settings, 300, 1800));
+          return sendJson(req, res, 200, wrapFeed(data), feedHdr(300, 1800));
         }
         const data = await getFeedWithCache(`col:d:${numeric}`, () =>
           auth.callUpstreamH5('/api/content/seminar/getSeminarDetailNoContentList', { method: 'GET', params: { seminarId: numeric }, priority: true })
@@ -3454,13 +4680,13 @@ const server = http.createServer(async (req, res) => {
         const data = await getFeedWithCache(`mon:info:${id}`, () =>
           auth.callUpstreamH5('/api/content/monthly/monthlyInfo', { method: 'GET', params: { monthlyId: id }, priority: true })
         );
-        return sendJson(req, res, 200, data, apiCacheHeaders(settings, 600, 3600));
+        return sendJson(req, res, 200, wrapFeed(data), feedHdr(600, 3600));
       }
 
       if (p === '/api/v1/plans') {
         requireFeature('plans');
         const data = await getFeedWithCache('plans', () => auth.callUpstreamH5('/api/content/stagePlan/getStagePlanList', { method: 'GET', params: {} }));
-        return sendJson(req, res, 200, data, apiCacheHeaders(settings, 600, 3600));
+        return sendJson(req, res, 200, data, feedHdr(600, 3600));
       }
       if (p === '/api/v1/learning-guide') {
         if (!exp.home_daily && !exp.plans) requireFeature('home_daily');
@@ -3470,7 +4696,7 @@ const server = http.createServer(async (req, res) => {
         const data = await getFeedWithCache(`lg:${month}:${endDate || 'head'}`, () =>
           auth.callUpstreamH5('/api/content/learningGuide/list', { method: 'GET', params })
         );
-        return sendJson(req, res, 200, data, apiCacheHeaders(settings, 300, 1800));
+        return sendJson(req, res, 200, wrapFeed(data), feedHdr(300, 1800));
       }
 
       if (p === '/api/v1/flashcards') {
@@ -3478,16 +4704,32 @@ const server = http.createServer(async (req, res) => {
         const data = await getFeedWithCache('fc:list', () =>
           auth.callUpstreamH5('/api/content/flashCard/collection/list', { method: 'GET', params: { pageNo: 1, pageSize: 30 } })
         );
-        return sendJson(req, res, 200, data, apiCacheHeaders(settings, 600, 3600));
+        return sendJson(req, res, 200, wrapFeed(data), feedHdr(600, 3600));
       }
       const mFc = p.match(/^\/api\/v1\/flashcards\/(\d+)$/);
       if (mFc) {
         requireFeature('flashcards');
         const id = Number(mFc[1]);
+        if (mCtx.metered && !mCtx.unlockedSet.has(`flashcard:${id}`)) {
+          return sendJson(
+            req,
+            res,
+            402,
+            {
+              error: 'post_locked',
+              message: '该速记闪卡合集需消耗 1 篇浏览额度购买访问权后查看',
+              locked: true,
+              kind: 'flashcard',
+              id: String(id),
+              quota: store.getInvitePoolStatus(mCtx.codes),
+            },
+            { 'cache-control': 'private, no-store' }
+          );
+        }
         const data = await getFeedWithCache(`fc:${id}`, () =>
-          auth.callUpstreamH5('/api/content/flashCard/collection', { method: 'POST', body: { id }, priority: true })
+          auth.callUpstreamH5('/api/content/flashCard/collection', { method: 'POST', body: { id }, priority: !mCtx.metered })
         );
-        return sendJson(req, res, 200, data, apiCacheHeaders(settings, 600, 3600));
+        return sendJson(req, res, 200, data, feedHdr(600, 3600));
       }
 
       // --- Extracted Inline Article Images (Edge-Cacheable Immutable .jpg/.png/.webp) ---
@@ -3595,6 +4837,33 @@ const server = http.createServer(async (req, res) => {
         if (!isAllowedAudioUrl(target)) {
           return sendJson(req, res, 403, { error: 'audio_host_not_allowed', message: '不允许代理该音频域名' });
         }
+        if (mCtx.metered) {
+          const aidParam = String(q.get('aid') || '').trim();
+          const sigParam = String(q.get('sig') || '').trim();
+          let allowedAudio = false;
+          if (aidParam && sigParam && verifyAudioAccess(aidParam, target, sigParam)) {
+            hydrateDailySentenceIdsFromCache();
+            allowedAudio = mCtx.unlockedSet.has(`article:${aidParam}`) || knownSentenceIds.has(aidParam);
+            if (!allowedAudio) {
+              const cachedArt = store.getArchiveDoc('article', aidParam);
+              if (cachedArt && isFreeShortQuoteObj(cachedArt)) allowedAudio = true;
+            }
+          } else {
+            const mPathAid = target.match(/\/zhitiao-audio\/(\d+)\//i);
+            if (mPathAid && mCtx.unlockedSet.has(`article:${mPathAid[1]}`)) {
+              allowedAudio = true;
+            }
+          }
+          if (!allowedAudio) {
+            return sendJson(
+              req,
+              res,
+              402,
+              { error: 'post_locked', message: '请先购买该文章访问权后再收听或下载音频' },
+              { 'cache-control': 'private, no-store' }
+            );
+          }
+        }
         return await streamAudioPipe(req, res, target);
       }
 
@@ -3606,7 +4875,7 @@ const server = http.createServer(async (req, res) => {
         const data = await getFeedWithCache(`self:fav:${pageNum}:${pageSize}`, () =>
           auth.callUpstreamH5('/api/content/defaultFolder/content', { method: 'GET', params: { pageNum, pageSize } })
         );
-        return sendJson(req, res, 200, data);
+        return sendJson(req, res, 200, wrapFeed(data), feedHdr(60, 180));
       }
       if (p === '/api/v1/self/ai-config') {
         requireFeature('ai_tools');

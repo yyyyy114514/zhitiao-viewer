@@ -26,18 +26,22 @@ import {
   FileCode,
   Printer,
   X,
+  Lock,
+  KeyRound,
+  RefreshCw,
 } from 'lucide-react';
 import type {
   ArticleDetail,
   AudioTrack,
   ExposureMap,
+  InviteQuotaInfo,
   PaperTheme,
   PostDetail,
   ReaderPrefs,
   ReaderTarget,
   TopicDetail,
 } from '../../types';
-import { api } from '../../lib/api';
+import { api, ApiError } from '../../lib/api';
 import {
   buildClientMarkdown,
   buildClientStandaloneHtml,
@@ -95,6 +99,10 @@ interface Props {
   onCollapseSplit?: () => void;
   onOpenSplit?: () => void;
   isMobileModal?: boolean;
+  inviteQuota?: InviteQuotaInfo | null;
+  onUnlockSingleTarget?: (target: ReaderTarget) => Promise<boolean>;
+  onRefreshQuota?: () => Promise<void>;
+  onOpenSwitchInvite?: () => void;
 }
 
 interface TocItem {
@@ -558,9 +566,16 @@ export const ReaderPane: React.FC<Props> = ({
   onCollapseSplit,
   onOpenSplit,
   isMobileModal,
+  inviteQuota,
+  onUnlockSingleTarget,
+  onRefreshQuota,
+  onOpenSwitchInvite,
 }) => {
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState('');
+  const [lockedInfo, setLockedInfo] = useState<{ kind: ReaderTarget['kind']; id: string; meta: any; quota: any } | null>(null);
+  const [unlockBusy, setUnlockBusy] = useState(false);
+  const [reloadSeq, setReloadSeq] = useState(0);
   const [article, setArticle] = useState<ArticleDetail | null>(null);
   const [post, setPost] = useState<PostDetail | null>(null);
   const [topic, setTopic] = useState<TopicDetail | null>(null);
@@ -612,6 +627,7 @@ export const ReaderPane: React.FC<Props> = ({
     let alive = true;
     setLoading(true);
     setErr('');
+    setLockedInfo(null);
     setArticle(null);
     setPost(null);
     setTopic(null);
@@ -637,13 +653,23 @@ export const ReaderPane: React.FC<Props> = ({
           if (alive) setArticle(d);
         }
       } catch (e: any) {
-        if (alive) setErr(e?.message || '内容加载失败');
+        if (!alive) return;
+        if (e instanceof ApiError && e.status === 402 && e.code === 'post_locked') {
+          setLockedInfo({
+            kind: target.kind,
+            id: String(e.data?.id || target.id),
+            meta: e.data?.meta || {},
+            quota: e.data?.quota || inviteQuota || null,
+          });
+        } else {
+          setErr(e?.message || '内容加载失败');
+        }
       } finally {
         if (alive) setLoading(false);
       }
     })();
     return () => { alive = false; };
-  }, [target.kind, target.id]);
+  }, [target.kind, target.id, reloadSeq]);
 
   const parsedArticle = useMemo(() => {
     if (!article) return { html: '', toc: [], paragraphs: [], notes: {} as Record<string, EssayNote>, noteList: [] as EssayNote[] };
@@ -1400,6 +1426,104 @@ export const ReaderPane: React.FC<Props> = ({
                 <span>正在展卷加载正文...</span>
               </div>
             </div>
+          ) : lockedInfo ? (
+            (() => {
+              const liveQ = inviteQuota?.metered ? inviteQuota : lockedInfo.quota;
+              const remaining = Math.max(0, Number(liveQ?.remaining ?? 0));
+              const total = Math.max(0, Number(liveQ?.total ?? 0));
+              const metaTitle =
+                lockedInfo.meta?.title ||
+                lockedInfo.meta?.conception ||
+                (lockedInfo.meta?.tags ? `作文题 · ${lockedInfo.meta.tags}` : '') ||
+                target.title ||
+                '待解锁内容';
+              const metaSub = lockedInfo.meta?.subtitle || lockedInfo.meta?.topic || target.subtitle || '';
+              return (
+                <div className="max-w-md mx-auto py-12 px-4 zt-post-header-enter">
+                  <div className="rounded-3xl bg-[#FAF9F6] text-[#1F1E1B] border border-[#EBE8E0] p-6 shadow-sm space-y-4">
+                    <div className="flex items-center gap-3">
+                      <div className="w-11 h-11 rounded-2xl bg-[#FCEAEA] text-[#C3241E] flex items-center justify-center shrink-0">
+                        <Lock className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="font-serif-zt font-bold text-base leading-tight">需购买访问权后浏览</p>
+                        <p className="text-[11px] text-[#76736B] mt-0.5">购买后永久解锁，可随时无限次回看与导出</p>
+                      </div>
+                    </div>
+
+                    <div className="rounded-2xl bg-white border border-[#EBE8E0] p-4 space-y-1.5">
+                      <p className="font-serif-zt font-bold text-sm text-[#1F1E1B] leading-snug">{metaTitle}</p>
+                      {metaSub && <p className="text-xs text-[#6E6B64] line-clamp-3 leading-relaxed">{metaSub}</p>}
+                      <div className="flex items-center gap-2 text-[11px] text-[#8C887E] pt-1 flex-wrap">
+                        {lockedInfo.meta?.author && <span>作者：{lockedInfo.meta.author}</span>}
+                        {Number(lockedInfo.meta?.wordCount || 0) > 0 && <span>· 约 {lockedInfo.meta.wordCount} 字</span>}
+                      </div>
+                    </div>
+
+                    <div className="rounded-2xl bg-[#FBF8F1] border border-[#EFE5CE] p-3.5 flex items-center justify-between gap-2">
+                      <span className="text-xs text-[#6E6759] font-medium">当前邀请码剩余额度</span>
+                      <span className="font-mono font-bold text-base text-[#C3241E]">
+                        {remaining}
+                        <span className="text-xs font-normal text-[#8C887E]"> / {total} 篇</span>
+                      </span>
+                    </div>
+
+                    {err && <p className="text-xs text-[#C3241E] bg-[#FCEAEA] px-3 py-2 rounded-xl">{err}</p>}
+
+                    {remaining > 0 ? (
+                      <button
+                        type="button"
+                        disabled={unlockBusy}
+                        onClick={async () => {
+                          if (!onUnlockSingleTarget || unlockBusy) return;
+                          setUnlockBusy(true);
+                          setErr('');
+                          try {
+                            const ok = await onUnlockSingleTarget({ ...target, id: lockedInfo.id, title: metaTitle });
+                            if (ok) {
+                              setLockedInfo(null);
+                              setReloadSeq((n) => n + 1);
+                            }
+                          } catch (e: any) {
+                            setErr(e?.message || '购买访问权失败');
+                          } finally {
+                            setUnlockBusy(false);
+                          }
+                        }}
+                        className="w-full py-3 rounded-2xl bg-[#C3241E] hover:bg-[#A81D18] disabled:opacity-50 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer transition"
+                      >
+                        {unlockBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <KeyRound className="w-4 h-4" />}
+                        <span>{unlockBusy ? '正在解锁...' : `确认购买并阅读（消耗 1 额 · 购后剩 ${remaining - 1} 额）`}</span>
+                      </button>
+                    ) : (
+                      <div className="grid grid-cols-2 gap-2">
+                        {onRefreshQuota && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await onRefreshQuota();
+                              setReloadSeq((n) => n + 1);
+                            }}
+                            className="py-2.5 px-3 rounded-xl bg-white border border-[#E5E1D6] hover:border-[#C3241E] text-xs font-medium text-[#1F1E1B] flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" /> 刷新额度
+                          </button>
+                        )}
+                        {onOpenSwitchInvite && (
+                          <button
+                            type="button"
+                            onClick={onOpenSwitchInvite}
+                            className="py-2.5 px-3 rounded-xl bg-[#C3241E] hover:bg-[#A81D18] text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <KeyRound className="w-3.5 h-3.5" /> 导入 / 管理邀请码
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()
           ) : err ? (
             <div className="max-w-md mx-auto py-20 text-center space-y-2 zt-post-header-enter">
               <p className="text-sm text-[#C3241E] font-medium">{err}</p>

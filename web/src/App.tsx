@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Home,
   Compass,
@@ -18,9 +18,9 @@ import {
   AlertTriangle,
   ArrowRight,
 } from 'lucide-react';
-import type { AudioTrack, BasketItem, BootstrapConfig, ExcerptItem, HistoryItem, ReaderPrefs, ReaderTarget } from './types';
-import { api } from './lib/api';
-import { formatZhitiaoInlineTitle } from './lib/quoteFormat';
+import type { AudioTrack, BasketItem, BootstrapConfig, ContentKind, ExcerptItem, HistoryItem, InviteQuotaInfo, ReaderPrefs, ReaderTarget } from './types';
+import { api, setPrefetchAccessFilter } from './lib/api';
+import { formatZhitiaoInlineTitle, parseZhitiaoTitle } from './lib/quoteFormat';
 import { GRADE_META, normalizeGrade } from './lib/gradeFilter';
 import { setGlobalMediaProxy } from './lib/mediaUrl';
 import {
@@ -35,7 +35,7 @@ import {
   type FontDownloadProgress,
 } from './lib/cloudFonts';
 import type { ExportEntry } from './lib/clientExport';
-import type { ClientBundleRequest } from './lib/clientBundler';
+import { resolveBundleTargetList, type ClientBundleRequest } from './lib/clientBundler';
 import {
   addExcerpt,
   clearBasket,
@@ -54,6 +54,12 @@ import {
   toggleBookmark,
 } from './lib/localStore';
 import { VisitorGateScreen } from './components/gate/VisitorGateScreen';
+import {
+  InvitePurchaseModal,
+  SwitchInviteModal,
+  type PurchasePromptItem,
+  type PurchasePromptState,
+} from './components/gate/InviteQuotaModals';
 import type { FontNotice } from './components/settings/SiteSettingsModal';
 import { HomePage } from './pages/HomePage';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -189,27 +195,72 @@ const VisitorApp: React.FC = () => {
   const [tourRestartSeq, setTourRestartSeq] = useState(0);
   const [tourPeekKind, setTourPeekKind] = useState<'audio' | 'basket' | null>(null);
   const tourAutoAttemptedRef = useRef(false);
+
+  // Per-invite metered browsing quota & unlock modal state
+  const [inviteQuota, setInviteQuota] = useState<InviteQuotaInfo | null>(() => boot?.inviteQuota || null);
+  const [quotaRefreshing, setQuotaRefreshing] = useState(false);
+  const [purchasePrompt, setPurchasePrompt] = useState<PurchasePromptState | null>(null);
+  const [switchInviteOpen, setSwitchInviteOpen] = useState(false);
+  const bundleCheckBusyRef = useRef(false);
+
+  const unlockedKeys = useMemo(() => new Set<string>(inviteQuota?.unlockedKeys || []), [inviteQuota]);
+  const isMeteredVisitor = Boolean(boot?.gateMode === 'invite' && inviteQuota?.metered);
+  const showPurchasedTab = Boolean(
+    boot?.gateMode === 'invite' &&
+      inviteQuota &&
+      (inviteQuota.metered ||
+        (inviteQuota.purchasedCount ?? inviteQuota.used ?? 0) > 0 ||
+        inviteQuota.invites?.some((inv) => inv.metered || inv.used > 0))
+  );
+  const purchasedCount = Math.max(
+    Number(inviteQuota?.purchasedCount ?? 0),
+    unlockedKeys.size
+  );
+  const purchasedRefreshKey = `${(inviteQuota?.codes || []).join(',')}|${purchasedCount}|${inviteQuota?.remaining ?? ''}`;
+
+  useEffect(() => {
+    setInviteQuota(boot?.inviteQuota || null);
+  }, [boot?.inviteQuota]);
+
+  useEffect(() => {
+    if (!isMeteredVisitor) {
+      setPrefetchAccessFilter(null);
+      return;
+    }
+    setPrefetchAccessFilter((t) => unlockedKeys.has(`${t.kind}:${t.id}`));
+    return () => setPrefetchAccessFilter(null);
+  }, [isMeteredVisitor, unlockedKeys]);
+
   const handleHomeHealthChange = React.useCallback((h: { loadedLiveInfo: boolean; unconfiguredOrFailed: boolean }) => {
     setHomeHealth((prev) =>
       prev.loadedLiveInfo === h.loadedLiveInfo && prev.unconfiguredOrFailed === h.unconfiguredOrFailed ? prev : h
     );
   }, []);
 
-  // Auto-trigger onboarding tour ONLY when account is configured & valid AND live info has been fetched
+  // Auto-trigger onboarding tour ONLY once on initial landing when account is configured & valid
+  // (never re-trigger after appending/switching invite codes or when modals are open)
   useEffect(() => {
-    if (!boot || !boot.unlocked || tourAutoAttemptedRef.current) return;
+    if (tourAutoAttemptedRef.current) return;
+    if (hasCompletedOnboarding()) {
+      tourAutoAttemptedRef.current = true;
+      return;
+    }
+    if (!boot || !boot.unlocked) return;
     if (boot.accountConfigured === false) return;
     const infoReady =
       homeHealth.loadedLiveInfo ||
       Boolean(boot.offlineOnly) ||
       (!boot.exposure?.home_daily && boot.accountConfigured === true);
     if (!infoReady) return;
+    // Lock auto-attempt immediately so later invite imports/switches never re-trigger the tour mid-session
     tourAutoAttemptedRef.current = true;
-    if (!hasCompletedOnboarding()) {
-      const t = window.setTimeout(() => setTourOpen(true), 420);
-      return () => window.clearTimeout(t);
-    }
-  }, [boot, homeHealth.loadedLiveInfo]);
+    if (boot.inviteQuota?.metered || switchInviteOpen || settingsOpen || Boolean(purchasePrompt)) return;
+    const t = window.setTimeout(() => {
+      markOnboardingCompleted();
+      setTourOpen(true);
+    }, 420);
+    return () => window.clearTimeout(t);
+  }, [boot, homeHealth.loadedLiveInfo, switchInviteOpen, settingsOpen, purchasePrompt]);
 
   // Detect portrait/mobile vs landscape/desktop (>= 768px)
   const [isWide, setIsWide] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 768 : false));
@@ -330,6 +381,7 @@ const VisitorApp: React.FC = () => {
     try {
       const cfg = await api.bootstrap();
       setBoot(cfg);
+      setInviteQuota(cfg.inviteQuota || null);
       if (cfg.siteTitle) document.title = cfg.siteTitle;
       setPrefs((prev) => {
         const savedRaw = localStorage.getItem('zt_local_prefs_v1');
@@ -343,6 +395,112 @@ const VisitorApp: React.FC = () => {
     } catch (e: any) {
       setBootErr(e?.message || '无法连接到后端服务');
     }
+  };
+
+  const refreshInviteQuota = async () => {
+    if (quotaRefreshing) return;
+    setQuotaRefreshing(true);
+    try {
+      const res = await api.inviteStatus();
+      setInviteQuota(res.inviteQuota || null);
+      setBoot((prev) => (prev ? { ...prev, inviteQuota: res.inviteQuota || null } : prev));
+    } catch {
+      await loadBootstrap();
+    } finally {
+      setQuotaRefreshing(false);
+    }
+  };
+
+  const handleImportInviteCodes = async (codes: string) => {
+    tourAutoAttemptedRef.current = true;
+    const prevMetered = Boolean(inviteQuota?.metered);
+    const res = await api.importInvites(codes);
+    try {
+      delete (window as any).__ZT_HOME_INIT__;
+    } catch {}
+    if (res.inviteQuota) {
+      setInviteQuota(res.inviteQuota);
+      setBoot((prev) => (prev ? { ...prev, unlocked: true, inviteQuota: res.inviteQuota } : prev));
+      if (prevMetered !== Boolean(res.inviteQuota.metered)) {
+        setHomeJumpKey((k) => k + 1);
+        setLibJumpKey((k) => k + 1);
+      }
+    } else {
+      await loadBootstrap();
+    }
+    setPurchasePrompt(null);
+    return res;
+  };
+
+  const handleRemoveInviteCode = async (code: string) => {
+    tourAutoAttemptedRef.current = true;
+    const prevMetered = Boolean(inviteQuota?.metered);
+    const res = await api.removeInvite(code);
+    try {
+      delete (window as any).__ZT_HOME_INIT__;
+    } catch {}
+    if (res.loggedOut) {
+      setActiveTarget(null);
+      setReaderStack([]);
+      setRightPaneClosed(false);
+      setPurchasePrompt(null);
+      setInviteQuota(null);
+      await loadBootstrap();
+      return res;
+    }
+    if (res.inviteQuota) {
+      setInviteQuota(res.inviteQuota);
+      setBoot((prev) => (prev ? { ...prev, inviteQuota: res.inviteQuota } : prev));
+      if (activeTarget && res.inviteQuota.metered) {
+        const nextUnlocked = new Set(res.inviteQuota.unlockedKeys || []);
+        const isCurrentFreeQuote =
+          activeTarget.kind === 'article' &&
+          (Boolean(activeTarget.isQuote) ||
+            (!activeTarget.coverPic &&
+              Boolean(activeTarget.title) &&
+              !activeTarget.title!.includes('｜') &&
+              parseZhitiaoTitle(activeTarget.title, { coverPic: activeTarget.coverPic }).isQuote));
+        if (!isCurrentFreeQuote && !nextUnlocked.has(`${activeTarget.kind}:${activeTarget.id}`)) {
+          setActiveTarget(null);
+          setReaderStack([]);
+        }
+      }
+      if (prevMetered !== Boolean(res.inviteQuota.metered)) {
+        setHomeJumpKey((k) => k + 1);
+        setLibJumpKey((k) => k + 1);
+      }
+    } else {
+      await loadBootstrap();
+    }
+    return res;
+  };
+
+  const handleSwitchInviteCode = async (newCode: string) => {
+    tourAutoAttemptedRef.current = true;
+    await api.unlockGate(newCode, 'invite');
+    try {
+      delete (window as any).__ZT_HOME_INIT__;
+    } catch {}
+    setActiveTarget(null);
+    setReaderStack([]);
+    setRightPaneClosed(false);
+    setPurchasePrompt(null);
+    await loadBootstrap();
+    setHomeJumpKey((k) => k + 1);
+    setLibJumpKey((k) => k + 1);
+  };
+
+  const handleLogoutInvite = async () => {
+    await api.logoutGate();
+    try {
+      delete (window as any).__ZT_HOME_INIT__;
+    } catch {}
+    setActiveTarget(null);
+    setReaderStack([]);
+    setRightPaneClosed(false);
+    setPurchasePrompt(null);
+    setInviteQuota(null);
+    await loadBootstrap();
   };
 
   useEffect(() => {
@@ -532,7 +690,40 @@ const VisitorApp: React.FC = () => {
     window.addEventListener('pointerup', onUp);
   };
 
-  const openFromFeed = (t: ReaderTarget) => {
+  const isItemFreeOrUnlocked = (item: {
+    kind: ContentKind;
+    id: string;
+    title?: string;
+    coverPic?: string;
+    isQuote?: boolean;
+    unlockedHint?: boolean;
+  }): boolean => {
+    if (!isMeteredVisitor) return true;
+    if (item.unlockedHint) return true;
+    if (unlockedKeys.has(`${item.kind}:${item.id}`)) return true;
+    if (item.kind === 'article') {
+      if (item.isQuote) return true;
+      if (!item.coverPic && item.title) {
+        const parsed = parseZhitiaoTitle(item.title, { coverPic: item.coverPic });
+        if (parsed.isQuote && !item.title.includes('｜')) return true;
+      }
+    }
+    return false;
+  };
+
+  const kindLabelOf = (kind: ContentKind) =>
+    kind === 'topic' ? '作文真题 · 解析与范文' : kind === 'post' ? '练笔作品' : '文章 / 范文 / 素材';
+
+  const unlockItemsOnServer = async (items: Array<{ kind: ContentKind; id: string; title?: string }>) => {
+    const res = await api.unlockInviteItems(items);
+    if (res.inviteQuota) {
+      setInviteQuota(res.inviteQuota);
+      setBoot((prev) => (prev ? { ...prev, inviteQuota: res.inviteQuota } : prev));
+    }
+    return res;
+  };
+
+  const openFromFeedDirect = (t: ReaderTarget) => {
     if (closeTargetTimerRef.current) {
       window.clearTimeout(closeTargetTimerRef.current);
       closeTargetTimerRef.current = null;
@@ -545,10 +736,10 @@ const VisitorApp: React.FC = () => {
     setRightPaneClosed(false);
     setReaderStack([]);
     setActiveTarget(cleanTarget);
-    setHistory(pushHistory({ kind: cleanTarget.kind, id: cleanTarget.id, title: cleanTitle, subtitle: cleanTarget.subtitle, coverPic: cleanTarget.coverPic }));
+    setHistory(pushHistory({ kind: cleanTarget.kind, id: cleanTarget.id, title: cleanTitle, subtitle: cleanTarget.subtitle, coverPic: cleanTarget.coverPic, isQuote: cleanTarget.isQuote }));
   };
 
-  const openLinkedTarget = (t: ReaderTarget) => {
+  const openLinkedTargetDirect = (t: ReaderTarget) => {
     if (closeTargetTimerRef.current) {
       window.clearTimeout(closeTargetTimerRef.current);
       closeTargetTimerRef.current = null;
@@ -564,7 +755,223 @@ const VisitorApp: React.FC = () => {
       return [...prev.slice(-14), activeTarget];
     });
     setActiveTarget(cleanTarget);
-    setHistory(pushHistory({ kind: cleanTarget.kind, id: cleanTarget.id, title: cleanTitle, subtitle: cleanTarget.subtitle, coverPic: cleanTarget.coverPic }));
+    setHistory(pushHistory({ kind: cleanTarget.kind, id: cleanTarget.id, title: cleanTitle, subtitle: cleanTarget.subtitle, coverPic: cleanTarget.coverPic, isQuote: cleanTarget.isQuote }));
+  };
+
+  const openFromFeed = (t: ReaderTarget) => {
+    if (isItemFreeOrUnlocked(t)) {
+      openFromFeedDirect(t);
+      return;
+    }
+    const cleanTitle = formatZhitiaoInlineTitle(t.title || `${t.kind} #${t.id}`, { coverPic: t.coverPic }) || `${t.kind} #${t.id}`;
+    setPurchasePrompt({
+      mode: 'read',
+      title: cleanTitle,
+      subtitle: t.subtitle,
+      kindLabel: kindLabelOf(t.kind),
+      totalCount: 1,
+      accessibleCount: 0,
+      lockedItems: [{ kind: t.kind, id: t.id, title: cleanTitle, subtitle: t.subtitle, coverPic: t.coverPic }],
+      onConfirmUnlockAll: async () => {
+        await unlockItemsOnServer([{ kind: t.kind, id: t.id, title: cleanTitle }]);
+        setPurchasePrompt(null);
+        openFromFeedDirect(t);
+      },
+    });
+  };
+
+  const openLinkedTarget = (t: ReaderTarget) => {
+    if (isItemFreeOrUnlocked(t)) {
+      openLinkedTargetDirect(t);
+      return;
+    }
+    const cleanTitle = formatZhitiaoInlineTitle(t.title || `${t.kind} #${t.id}`, { coverPic: t.coverPic }) || `${t.kind} #${t.id}`;
+    setPurchasePrompt({
+      mode: 'read',
+      title: cleanTitle,
+      subtitle: t.subtitle,
+      kindLabel: kindLabelOf(t.kind),
+      totalCount: 1,
+      accessibleCount: 0,
+      lockedItems: [{ kind: t.kind, id: t.id, title: cleanTitle, subtitle: t.subtitle, coverPic: t.coverPic }],
+      onConfirmUnlockAll: async () => {
+        await unlockItemsOnServer([{ kind: t.kind, id: t.id, title: cleanTitle }]);
+        setPurchasePrompt(null);
+        openLinkedTargetDirect(t);
+      },
+    });
+  };
+
+  const handleToggleBasket = (item: { kind: ContentKind; id: string; title: string; subtitle?: string; coverPic?: string; isQuote?: boolean }) => {
+    const cleanItem = { ...item, title: formatZhitiaoInlineTitle(item.title, { coverPic: item.coverPic }) || item.title };
+    // Always allow removing from basket without prompting
+    if (isInBasket(cleanItem.kind, cleanItem.id) || isItemFreeOrUnlocked(cleanItem)) {
+      setBasket(toggleBasketItem(cleanItem));
+      return;
+    }
+    setPurchasePrompt({
+      mode: 'basket',
+      title: cleanItem.title,
+      subtitle: cleanItem.subtitle,
+      kindLabel: kindLabelOf(cleanItem.kind),
+      totalCount: 1,
+      accessibleCount: 0,
+      lockedItems: [cleanItem],
+      onConfirmUnlockAll: async () => {
+        await unlockItemsOnServer([{ kind: cleanItem.kind, id: cleanItem.id, title: cleanItem.title }]);
+        setPurchasePrompt(null);
+        setBasket(toggleBasketItem(cleanItem));
+      },
+    });
+  };
+
+  const handleBatchAddBasket = (
+    items: Array<{ kind: ContentKind; id: string; title: string; subtitle?: string; coverPic?: string; isQuote?: boolean }>,
+    label = '批量加入下载篮'
+  ) => {
+    const cleanItems = items
+      .filter((it) => it?.id && !isInBasket(it.kind, it.id))
+      .map((it) => ({ ...it, title: formatZhitiaoInlineTitle(it.title, { coverPic: it.coverPic }) || it.title }));
+    if (!cleanItems.length) return;
+    if (!isMeteredVisitor) {
+      let next = basket;
+      for (const it of cleanItems) next = toggleBasketItem(it);
+      setBasket(next);
+      return;
+    }
+    const accessible = cleanItems.filter((it) => isItemFreeOrUnlocked(it));
+    const locked = cleanItems.filter((it) => !isItemFreeOrUnlocked(it));
+    if (locked.length === 0) {
+      let next = basket;
+      for (const it of accessible) next = toggleBasketItem(it);
+      setBasket(next);
+      return;
+    }
+    setPurchasePrompt({
+      mode: 'batch-basket',
+      title: label,
+      kindLabel: `共 ${cleanItems.length} 篇待入篮`,
+      totalCount: cleanItems.length,
+      accessibleCount: accessible.length,
+      lockedItems: locked,
+      onConfirmUnlockAll: async () => {
+        await unlockItemsOnServer(locked.map((x) => ({ kind: x.kind, id: x.id, title: x.title })));
+        setPurchasePrompt(null);
+        let next = basket;
+        for (const it of cleanItems) next = toggleBasketItem(it);
+        setBasket(next);
+      },
+      onProceedAccessibleOnly:
+        accessible.length > 0
+          ? () => {
+              setPurchasePrompt(null);
+              let next = basket;
+              for (const it of accessible) next = toggleBasketItem(it);
+              setBasket(next);
+            }
+          : undefined,
+    });
+  };
+
+  const handleStartClientBundle = async (req: ClientBundleRequest) => {
+    if (!isMeteredVisitor) {
+      setBasketEverActive(true);
+      setExternalBundleReq(req);
+      return;
+    }
+    if (bundleCheckBusyRef.current) return;
+    bundleCheckBusyRef.current = true;
+    try {
+      const resolved = await resolveBundleTargetList(req);
+      const allItems = resolved.items;
+      if (!allItems.length) {
+        setBasketEverActive(true);
+        setExternalBundleReq(req);
+        return;
+      }
+      const accessible = allItems.filter((it) => isItemFreeOrUnlocked(it));
+      const locked = allItems.filter((it) => !isItemFreeOrUnlocked(it));
+      if (locked.length === 0) {
+        setBasketEverActive(true);
+        setExternalBundleReq({
+          ...req,
+          scope: 'basket',
+          title: resolved.bundleTitle,
+          items: allItems.map((x) => ({ kind: x.kind, id: x.id })),
+        });
+        return;
+      }
+      setPurchasePrompt({
+        mode: 'bundle',
+        title: resolved.bundleTitle || req.title || '整本打包下载',
+        kindLabel: req.scope === 'monthly' ? '范文月刊整期打包' : '精选合集整本打包',
+        totalCount: allItems.length,
+        accessibleCount: accessible.length,
+        lockedItems: locked,
+        onConfirmUnlockAll: async () => {
+          await unlockItemsOnServer(locked.map((x) => ({ kind: x.kind, id: x.id, title: x.title })));
+          setPurchasePrompt(null);
+          setBasketEverActive(true);
+          setExternalBundleReq({
+            ...req,
+            scope: 'basket',
+            title: resolved.bundleTitle,
+            items: allItems.map((x) => ({ kind: x.kind, id: x.id })),
+          });
+        },
+        onProceedAccessibleOnly:
+          accessible.length > 0
+            ? () => {
+                setPurchasePrompt(null);
+                setBasketEverActive(true);
+                setExternalBundleReq({
+                  ...req,
+                  scope: 'basket',
+                  title: `${resolved.bundleTitle}_已购${accessible.length}篇`,
+                  items: accessible.map((x) => ({ kind: x.kind, id: x.id })),
+                });
+              }
+            : undefined,
+      });
+    } catch {
+      setBasketEverActive(true);
+      setExternalBundleReq(req);
+    } finally {
+      bundleCheckBusyRef.current = false;
+    }
+  };
+
+  const handleRequireBasketUnlock = (
+    items: BasketItem[],
+    title: string,
+    onReady: (allowedItems: BasketItem[]) => void
+  ) => {
+    const accessible = items.filter((it) => isItemFreeOrUnlocked(it));
+    const locked = items.filter((it) => !isItemFreeOrUnlocked(it));
+    if (locked.length === 0) {
+      onReady(items);
+      return;
+    }
+    setPurchasePrompt({
+      mode: 'bundle',
+      title,
+      kindLabel: '下载篮导出前确认',
+      totalCount: items.length,
+      accessibleCount: accessible.length,
+      lockedItems: locked as PurchasePromptItem[],
+      onConfirmUnlockAll: async () => {
+        await unlockItemsOnServer(locked.map((x) => ({ kind: x.kind, id: x.id, title: x.title })));
+        setPurchasePrompt(null);
+        onReady(items);
+      },
+      onProceedAccessibleOnly:
+        accessible.length > 0
+          ? () => {
+              setPurchasePrompt(null);
+              onReady(accessible);
+            }
+          : undefined,
+    });
   };
 
   const goBackReader = () => {
@@ -633,8 +1040,11 @@ const VisitorApp: React.FC = () => {
           initialSubTab={homeSub}
           activeTarget={effectiveActiveTarget}
           isInBasket={isInBasket}
-          onToggleBasket={(item) => setBasket(toggleBasketItem({ ...item, title: formatZhitiaoInlineTitle(item.title, { coverPic: item.coverPic }) || item.title }))}
+          onToggleBasket={handleToggleBasket}
+          onBatchAddBasket={handleBatchAddBasket}
           onOpenTarget={openFromFeed}
+          metered={isMeteredVisitor}
+          unlockedKeys={unlockedKeys}
           onJumpSearch={(w) => {
             if (w) setSearchWord(w);
             setNav('search');
@@ -657,8 +1067,10 @@ const VisitorApp: React.FC = () => {
               grade={prefs.grade}
               activeTarget={effectiveActiveTarget}
               isInBasket={isInBasket}
-              onToggleBasket={(item) => setBasket(toggleBasketItem({ ...item, title: formatZhitiaoInlineTitle(item.title, { coverPic: item.coverPic }) || item.title }))}
+              onToggleBasket={handleToggleBasket}
               onOpenTarget={openFromFeed}
+              metered={isMeteredVisitor}
+              unlockedKeys={unlockedKeys}
               onJumpSearch={(w) => {
                 if (w) setSearchWord(w);
                 setNav('search');
@@ -700,12 +1112,11 @@ const VisitorApp: React.FC = () => {
               initialMonthlyId={libMonId}
               activeTarget={effectiveActiveTarget}
               isInBasket={isInBasket}
-              onToggleBasket={(item) => setBasket(toggleBasketItem({ ...item, title: formatZhitiaoInlineTitle(item.title, { coverPic: item.coverPic }) || item.title }))}
+              onToggleBasket={handleToggleBasket}
               onOpenTarget={openFromFeed}
-              onStartClientBundle={(req) => {
-                setBasketEverActive(true);
-                setExternalBundleReq(req);
-              }}
+              metered={isMeteredVisitor}
+              unlockedKeys={unlockedKeys}
+              onStartClientBundle={handleStartClientBundle}
             />
           </Suspense>
         </div>
@@ -719,8 +1130,11 @@ const VisitorApp: React.FC = () => {
               initialWord={searchWord}
               activeTarget={effectiveActiveTarget}
               isInBasket={isInBasket}
-              onToggleBasket={(item) => setBasket(toggleBasketItem({ ...item, title: formatZhitiaoInlineTitle(item.title, { coverPic: item.coverPic }) || item.title }))}
+              onToggleBasket={handleToggleBasket}
+              onBatchAddBasket={handleBatchAddBasket}
               onOpenTarget={openFromFeed}
+              metered={isMeteredVisitor}
+              unlockedKeys={unlockedKeys}
             />
           </Suspense>
         </div>
@@ -733,6 +1147,14 @@ const VisitorApp: React.FC = () => {
               bookmarks={bookmarks}
               excerpts={excerpts}
               history={history}
+              showPurchasedTab={showPurchasedTab}
+              purchasedCount={purchasedCount}
+              purchasedRefreshKey={purchasedRefreshKey}
+              inviteQuota={inviteQuota}
+              isInBasket={isInBasket}
+              onToggleBasket={handleToggleBasket}
+              onBatchAddBasket={handleBatchAddBasket}
+              onOpenSwitchInvite={() => setSwitchInviteOpen(true)}
               onRemoveBookmark={(item) => setBookmarks(toggleBookmark(item))}
               onRemoveExcerpt={(id) => setExcerpts(removeExcerpt(id))}
               onClearHistory={() => setHistory(clearHistory())}
@@ -945,8 +1367,15 @@ const VisitorApp: React.FC = () => {
                 <Settings className="w-4 h-4 shrink-0 text-[#C3241E]" />
                 <span className="truncate">设置</span>
               </span>
-              <span className="px-1.5 py-0.5 rounded-md bg-white border border-[#E5E1D6] text-[10px] text-[#6E6B64] shrink-0 whitespace-nowrap">
-                {currentGradeLabel}
+              <span className="flex items-center gap-1 shrink-0">
+                {isMeteredVisitor && (
+                  <span className="px-1.5 py-0.5 rounded-md bg-[#FCEAEA] border border-[#F3D1D0] text-[10px] font-semibold text-[#C3241E] whitespace-nowrap">
+                    余 {Math.max(0, Number(inviteQuota?.remaining ?? 0))} 额
+                  </span>
+                )}
+                <span className="px-1.5 py-0.5 rounded-md bg-white border border-[#E5E1D6] text-[10px] text-[#6E6B64] whitespace-nowrap">
+                  {currentGradeLabel}
+                </span>
               </span>
             </button>
 
@@ -1167,11 +1596,14 @@ const VisitorApp: React.FC = () => {
                         toggleBookmark({ ...item, title: formatZhitiaoInlineTitle(item.title, { coverPic: item.coverPic }) || item.title })
                       )
                     }
-                    onToggleBasket={(item) =>
-                      setBasket(
-                        toggleBasketItem({ ...item, title: formatZhitiaoInlineTitle(item.title, { coverPic: item.coverPic }) || item.title })
-                      )
-                    }
+                    onToggleBasket={handleToggleBasket}
+                    inviteQuota={inviteQuota}
+                    onUnlockSingleTarget={async (t) => {
+                      await unlockItemsOnServer([{ kind: t.kind, id: t.id, title: t.title }]);
+                      return true;
+                    }}
+                    onRefreshQuota={refreshInviteQuota}
+                    onOpenSwitchInvite={() => setSwitchInviteOpen(true)}
                     onAddExcerpt={(quote, title, author) =>
                       setExcerpts(addExcerpt({ text: quote, sourceTitle: formatZhitiaoInlineTitle(title) || title, sourceAuthor: author, target: activeTarget }))
                     }
@@ -1225,7 +1657,14 @@ const VisitorApp: React.FC = () => {
             isBookmarked={isBookmarked(activeTarget.kind, activeTarget.id)}
             isInBasket={isInBasket(activeTarget.kind, activeTarget.id)}
             onToggleBookmark={(item) => setBookmarks(toggleBookmark(item))}
-            onToggleBasket={(item) => setBasket(toggleBasketItem(item))}
+            onToggleBasket={handleToggleBasket}
+            inviteQuota={inviteQuota}
+            onUnlockSingleTarget={async (t) => {
+              await unlockItemsOnServer([{ kind: t.kind, id: t.id, title: t.title }]);
+              return true;
+            }}
+            onRefreshQuota={refreshInviteQuota}
+            onOpenSwitchInvite={() => setSwitchInviteOpen(true)}
             onAddExcerpt={(quote, title, author) => setExcerpts(addExcerpt({ text: quote, sourceTitle: title, sourceAuthor: author, target: activeTarget }))}
             onOpenPoster={(quote, title, author) => setPosterState({ open: true, quote, title, author })}
             onOpenImageExport={(entry) => setImageExportEntry(entry)}
@@ -1290,6 +1729,9 @@ const VisitorApp: React.FC = () => {
             openTrigger={basketOpenSeq}
             forceShowBall={tourOpen}
             forceBallPeek={tourOpen && tourPeekKind === 'basket'}
+            metered={isMeteredVisitor}
+            isItemUnlockedOrFree={isItemFreeOrUnlocked}
+            onRequireBatchUnlock={handleRequireBasketUnlock}
           />
         </Suspense>
       )}
@@ -1341,6 +1783,11 @@ const VisitorApp: React.FC = () => {
           <SiteSettingsModal
             open={settingsOpen}
             prefs={prefs}
+            gateMode={boot.gateMode}
+            inviteQuota={inviteQuota}
+            quotaRefreshing={quotaRefreshing}
+            onRefreshQuota={refreshInviteQuota}
+            onOpenSwitchInvite={() => setSwitchInviteOpen(true)}
             defaultMediaProxy={Boolean(boot.mediaProxyDefault)}
             basketCount={basket.length}
             onOpenBasket={() => {
@@ -1376,6 +1823,25 @@ const VisitorApp: React.FC = () => {
         </Suspense>
       )}
 
+      <InvitePurchaseModal
+        prompt={purchasePrompt}
+        quota={inviteQuota}
+        refreshing={quotaRefreshing}
+        onRefreshQuota={refreshInviteQuota}
+        onOpenSwitchInvite={() => setSwitchInviteOpen(true)}
+        onClose={() => setPurchasePrompt(null)}
+      />
+
+      <SwitchInviteModal
+        open={switchInviteOpen}
+        quota={inviteQuota}
+        onImportCodes={handleImportInviteCodes}
+        onSwitchCode={handleSwitchInviteCode}
+        onRemoveCode={inviteQuota ? handleRemoveInviteCode : undefined}
+        onLogoutInvite={inviteQuota ? handleLogoutInvite : undefined}
+        onClose={() => setSwitchInviteOpen(false)}
+      />
+
       {tourOpen && (
         <Suspense fallback={null}>
           <OnboardingTour
@@ -1388,7 +1854,7 @@ const VisitorApp: React.FC = () => {
             hasAudioTrack={Boolean(audioTrack)}
             basketCount={basket.length}
             settingsOpen={settingsOpen}
-            subModalOpen={Boolean(imageExportEntry) || posterState.open}
+            subModalOpen={Boolean(imageExportEntry) || posterState.open || switchInviteOpen || Boolean(purchasePrompt)}
             onNeedOrbPeekChange={setTourPeekKind}
             onSwitchNav={(targetNav) => setNav(targetNav)}
             onEnsureCollectionsRoot={() => {

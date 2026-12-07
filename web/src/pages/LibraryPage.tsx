@@ -36,9 +36,11 @@ interface Props {
   initialMonthlyId?: string | null;
   activeTarget: ReaderTarget | null;
   isInBasket: (kind: ReaderTarget['kind'], id: string) => boolean;
-  onToggleBasket: (item: { kind: ReaderTarget['kind']; id: string; title: string; subtitle?: string; coverPic?: string }) => void;
+  onToggleBasket: (item: { kind: ReaderTarget['kind']; id: string; title: string; subtitle?: string; coverPic?: string; isQuote?: boolean }) => void;
   onOpenTarget: (t: ReaderTarget) => void;
   onStartClientBundle: (req: ClientBundleRequest) => void;
+  metered?: boolean;
+  unlockedKeys?: Set<string>;
 }
 
 function shiftGuideMonth(ym: string, delta: number, maxYm: string): string {
@@ -63,6 +65,8 @@ export const LibraryPage: React.FC<Props> = ({
   onToggleBasket,
   onOpenTarget,
   onStartClientBundle,
+  metered = false,
+  unlockedKeys,
 }) => {
   const activeGrade = normalizeGrade(grade || 'all');
   const todayYm = useMemo(() => toChinaDateString(Date.now()).slice(0, 7), []);
@@ -497,17 +501,25 @@ export const LibraryPage: React.FC<Props> = ({
                       const active = activeTarget?.kind === 'article' && activeTarget.id === String(a.id);
                       const inB = isInBasket('article', String(a.id));
                       const cleanTitle = formatZhitiaoInlineTitle(asText(a.title), { coverPic: a.coverPic });
+                      const isUnlocked = Boolean(metered && (a._unlocked || unlockedKeys?.has(`article:${a.id}`)));
                       return (
                         <div
                           key={`${a.id}-${idx}`}
-                          onClick={() => onOpenTarget({ kind: 'article', id: String(a.id), title: cleanTitle, subtitle: a.subtitle, coverPic: a.coverPic })}
+                          onClick={() => onOpenTarget({ kind: 'article', id: String(a.id), title: cleanTitle, subtitle: a.subtitle, coverPic: a.coverPic, isQuote: Boolean(a._freeQuote) })}
                           className={`px-4 py-3 flex items-center gap-3 cursor-pointer transition ${
                             active ? 'bg-[#FCEAEA]/50' : 'hover:bg-[#FAF9F6]'
                           }`}
                         >
                           <span className="text-xs font-mono text-[#9A968C] w-6 shrink-0">{String(idx + 1).padStart(2, '0')}</span>
                           <div className="flex-1 min-w-0">
-                            <p className="text-sm font-medium text-[#1F1E1B] line-clamp-1">{cleanTitle}</p>
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <p className="text-sm font-medium text-[#1F1E1B] line-clamp-1">{cleanTitle}</p>
+                              {isUnlocked && (
+                                <span className="shrink-0 px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-medium whitespace-nowrap">
+                                  已解锁
+                                </span>
+                              )}
+                            </div>
                             {asText(a.subtitle) && <p className="text-xs text-[#76736B] line-clamp-1 mt-0.5">{asText(a.subtitle)}</p>}
                           </div>
                           <button
@@ -641,15 +653,23 @@ export const LibraryPage: React.FC<Props> = ({
                   <div className="bg-white rounded-2xl border border-[#EBE8E0] divide-y divide-[#F2F0EA]">
                     {(monDetail.contentList || []).map((a: any, i: number) => {
                       const cleanTitle = formatZhitiaoInlineTitle(asText(a.title), { coverPic: a.coverPic });
+                      const isUnlocked = Boolean(metered && (a._unlocked || unlockedKeys?.has(`article:${a.id}`)));
                       return (
                         <div
                           key={a.id}
-                          onClick={() => onOpenTarget({ kind: 'article', id: String(a.id), title: cleanTitle, subtitle: a.subtitle, coverPic: a.coverPic })}
+                          onClick={() => onOpenTarget({ kind: 'article', id: String(a.id), title: cleanTitle, subtitle: a.subtitle, coverPic: a.coverPic, isQuote: Boolean(a._freeQuote) })}
                           className="px-4 py-3 flex items-center gap-3 hover:bg-[#FAF9F6] cursor-pointer"
                         >
                           <span className="text-xs font-mono text-[#9A968C] w-6 shrink-0">{String(i + 1).padStart(2, '0')}</span>
                           <div className="flex-1 min-w-0">
-                            <p className="text-sm font-medium line-clamp-1">{cleanTitle}</p>
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <p className="text-sm font-medium line-clamp-1">{cleanTitle}</p>
+                              {isUnlocked && (
+                                <span className="shrink-0 px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-medium whitespace-nowrap">
+                                  已解锁
+                                </span>
+                              )}
+                            </div>
                             {a.subtitle && <p className="text-xs text-[#76736B] line-clamp-1">{a.subtitle}</p>}
                           </div>
                           {a.mediaEntityFile && <span className="shrink-0 whitespace-nowrap text-[10px] px-1.5 py-0.5 rounded bg-[#FCEAEA] text-[#C3241E]">有声</span>}

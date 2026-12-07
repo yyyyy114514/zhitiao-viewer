@@ -168,19 +168,24 @@ async function fetchMediaBytesOnce(origUrl: string, timeoutMs = 6000): Promise<{
   return fetchCandidate(optUrl, false);
 }
 
-export async function runClientBundle(
+export interface ResolvedBundleTarget {
+  kind: ContentKind;
+  id: string;
+  title?: string;
+  coverPic?: string;
+  isQuote?: boolean;
+  unlockedHint?: boolean;
+}
+
+export async function resolveBundleTargetList(
   req: ClientBundleRequest,
   onProgress?: (p: ClientBundleProgress) => void
-): Promise<ClientBundleResult> {
-  const t0 = performance.now();
-  const report = (p: ClientBundleProgress) => onProgress?.(p);
-
-  // 1. Resolve target items completely on the client
+): Promise<{ bundleTitle: string; items: ResolvedBundleTarget[] }> {
   let bundleTitle = req.title || '纸条文库合辑';
-  let targetItems: Array<{ kind: ContentKind; id: string }> = [];
+  const targetItems: ResolvedBundleTarget[] = [];
 
   if (req.scope === 'collection' && req.collectionId) {
-    report({ phase: 'resolving', total: 0, done: 0, message: '正在读取合集目录...' });
+    onProgress?.({ phase: 'resolving', total: 0, done: 0, message: '正在读取合集目录...' });
     const [detail, firstPage] = await Promise.all([
       api.collectionDetail(req.collectionId).catch(() => null),
       api.collectionContents(req.collectionId, 1),
@@ -198,31 +203,68 @@ export async function runClientBundle(
     }
     const seen = new Set<string>();
     for (const row of allRows) {
-      const aid = (row?.article && row.article.id) || row?.id;
+      const art = (row && row.article) || row;
+      const aid = art?.id;
       if (!aid) continue;
       const idStr = String(aid);
       if (seen.has(idStr)) continue;
       seen.add(idStr);
-      targetItems.push({ kind: 'article', id: idStr });
+      const parsedT = parseZhitiaoTitle(art?.title || '', { coverPic: art?.coverPic });
+      targetItems.push({
+        kind: 'article',
+        id: idStr,
+        title: parsedT.inlineText || String(art?.title || `文章 #${idStr}`),
+        coverPic: art?.coverPic || '',
+        isQuote: Boolean(art?._freeQuote || (!art?.coverPic && parsedT.isQuote)),
+        unlockedHint: Boolean(art?._unlocked),
+      });
     }
   } else if (req.scope === 'monthly' && req.monthlyId) {
-    report({ phase: 'resolving', total: 0, done: 0, message: '正在读取月刊目录...' });
+    onProgress?.({ phase: 'resolving', total: 0, done: 0, message: '正在读取月刊目录...' });
     const detail = await api.monthlyDetail(req.monthlyId);
     if (detail?.name) bundleTitle = detail.name;
     const seen = new Set<string>();
     for (const row of detail?.contentList || []) {
-      const aid = row?.id || (row?.article && row.article.id);
+      const art = (row && row.article) || row;
+      const aid = art?.id;
       if (!aid) continue;
       const idStr = String(aid);
       if (seen.has(idStr)) continue;
       seen.add(idStr);
-      targetItems.push({ kind: 'article', id: idStr });
+      const parsedT = parseZhitiaoTitle(art?.title || '', { coverPic: art?.coverPic });
+      targetItems.push({
+        kind: 'article',
+        id: idStr,
+        title: parsedT.inlineText || String(art?.title || `文章 #${idStr}`),
+        coverPic: art?.coverPic || '',
+        isQuote: Boolean(art?._freeQuote || (!art?.coverPic && parsedT.isQuote)),
+        unlockedHint: Boolean(art?._unlocked),
+      });
     }
   } else {
-    targetItems = (req.items || []).slice(0, 80);
+    for (const it of (req.items || []).slice(0, 80)) {
+      if (it?.id) targetItems.push({ kind: it.kind, id: String(it.id) });
+    }
   }
 
-  targetItems = targetItems.slice(0, 80);
+  return { bundleTitle, items: targetItems.slice(0, 80) };
+}
+
+export async function runClientBundle(
+  req: ClientBundleRequest,
+  onProgress?: (p: ClientBundleProgress) => void
+): Promise<ClientBundleResult> {
+  const t0 = performance.now();
+  const report = (p: ClientBundleProgress) => onProgress?.(p);
+
+  // 1. Resolve target items completely on the client
+  const resolvedList = await resolveBundleTargetList(req, report);
+  const bundleTitle = resolvedList.bundleTitle;
+  const targetItems: Array<{ kind: ContentKind; id: string }> = resolvedList.items.map((x) => ({
+    kind: x.kind,
+    id: x.id,
+  }));
+
   if (!targetItems.length) {
     throw new Error('没有找到可导出的文章内容');
   }

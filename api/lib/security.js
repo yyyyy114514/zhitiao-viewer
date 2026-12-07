@@ -189,18 +189,67 @@ class SecurityGuard {
   verifyVisitorRequest(req, settings) {
     const mode = (settings && settings.gateMode) || 'open';
     if (mode === 'open') return { ok: true, mode: 'open' };
-    // Admin session always bypasses visitor gate
-    if (this.verifyAdminRequest(req).ok) return { ok: true, mode: 'admin' };
 
     const token = getBearerOrCookie(req, 'x-visitor-token', 'zt_visitor_token');
-    const payload = this.vault.verifyToken(token, 'visitor');
-    if (!payload) return { ok: false, mode };
-    if (mode === 'passcode' && payload.gm !== 'passcode' && payload.gm !== 'invite') return { ok: false, mode };
-    if (mode === 'invite' && payload.gm !== 'invite') return { ok: false, mode };
-    if (payload.gm === 'invite' && payload.ic && this.store && typeof this.store.isInviteActive === 'function') {
-      if (!this.store.isInviteActive(payload.ic)) return { ok: false, mode };
+    const payload = token ? this.vault.verifyToken(token, 'visitor') : null;
+    if (payload) {
+      const rawCodes = Array.isArray(payload.ics) && payload.ics.length
+        ? payload.ics
+        : payload.ic
+        ? [payload.ic]
+        : [];
+      const seen = new Set();
+      const codes = [];
+      for (const c of rawCodes) {
+        const clean = String(c || '').trim();
+        if (clean && !seen.has(clean)) {
+          seen.add(clean);
+          codes.push(clean);
+          if (codes.length >= 20) break;
+        }
+      }
+      const now = Date.now();
+      const resolveActiveInvites = () => {
+        if (!codes.length || !this.store) return [];
+        if (typeof this.store.getInvite === 'function') {
+          const act = [];
+          for (const c of codes) {
+            let inv = this.store.getInvite(c);
+            if (inv && inv.enabled && inv.pending_activation && typeof this.store.activateInviteIfNeeded === 'function') {
+              inv = this.store.activateInviteIfNeeded(c, now) || inv;
+            }
+            if (inv && inv.enabled && (!inv.expires_at || inv.expires_at >= now)) {
+              act.push(inv);
+            }
+          }
+          return act;
+        }
+        if (typeof this.store.isInviteActive === 'function') {
+          return codes.filter((c) => this.store.isInviteActive(c)).map((c) => ({ code: c }));
+        }
+        return [];
+      };
+      if (mode === 'passcode' && (payload.gm === 'passcode' || payload.gm === 'invite')) {
+        if (payload.gm === 'invite' && codes.length > 0 && this.store) {
+          const activeInvites = resolveActiveInvites();
+          if (activeInvites.length > 0) {
+            return { ok: true, mode, payload, codes, activeInvites, invite: activeInvites[0] };
+          }
+        } else if (payload.gm === 'passcode') {
+          return { ok: true, mode, payload };
+        }
+      }
+      if (mode === 'invite' && payload.gm === 'invite' && codes.length > 0) {
+        const activeInvites = resolveActiveInvites();
+        if (activeInvites.length > 0) {
+          return { ok: true, mode: 'invite', payload, codes, activeInvites, invite: activeInvites[0] };
+        }
+      }
     }
-    return { ok: true, mode, payload };
+
+    // Admin session bypasses visitor gate when no active visitor invite/passcode token is attached
+    if (this.verifyAdminRequest(req).ok) return { ok: true, mode: 'admin' };
+    return { ok: false, mode };
   }
 }
 

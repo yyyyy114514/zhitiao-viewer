@@ -198,8 +198,8 @@ node server.js
 | 配置项 | 说明 |
 | --- | --- |
 | **功能开放预设** | `self_full` 自用全开 / `shared_readonly` 对外只读 / `offline_vault` 纯离线本地归档 |
-| **访客门禁** | 支持 `open` 公开、`passcode` 统一口令、`invite` 小时级有效期与次数限制的多邀请码门禁 |
-| **本机邀请码 API** | 仅限 `127.0.0.1` 直连免鉴权调用 `POST http://127.0.0.1:8787/api/local/invites`（支持 `hours`/`maxUses`/`note`），经 Tunnel 或公网自动 `403` 拦截 |
+| **访客门禁** | 支持 `open` 公开、`passcode` 统一口令、`invite` 多邀请码门禁（单码独立浏览计费开关与可购帖数上限、短金句免费、有效时长支持「激活模式」首次进站开始计时、多邀请码合并临期优先分配、书房「我购买的」及剩余天数自查） |
+| **本机邀请码 API** | 仅限 `127.0.0.1` 直连免鉴权调用 `GET/POST/PUT/PATCH/DELETE http://127.0.0.1:8787/api/local/invites[/:code]`（JSON Body 或 Query 均支持 `hours`/`days`/`activateOnFirstUse`/`metered`/`postQuota`/`addQuota`/`enabled`/`note`），经 Tunnel 或公网自动 `403` 拦截 |
 | **后台访问策略** | 支持 `localhost_only` 仅本机直连与 `public_stealth` 自定义路径公网访问 |
 | **定时清缓存** | 支持配置自动清理周期、缓存保留天数与磁盘占用上限 |
 | **全库归档与导出** | 支持导入本地归档、后台预热入库以及全库 ZIP 导出 |

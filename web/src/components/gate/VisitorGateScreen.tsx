@@ -47,7 +47,7 @@ export const VisitorGateScreen: React.FC<Props> = ({ mode, siteTitle, siteSubtit
           <Sparkles className="w-4 h-4 text-[#C3241E] shrink-0 mt-0.5" />
           <span>
             {mode === 'invite'
-              ? '本站已开启邀请码访问控制，请输入管理员分享给你的专属邀请码进入阅读与下载。'
+              ? '本站已开启邀请码访问控制，请输入管理员分享给你的专属邀请码进入阅读与下载（如有多个邀请码，可用空格或逗号分隔一次导入合并额度）。'
               : '本站已开启访问口令保护，请输入访问口令进入阅读与搜索。'}
           </span>
         </div>
@@ -61,7 +61,7 @@ export const VisitorGateScreen: React.FC<Props> = ({ mode, siteTitle, siteSubtit
               type={mode === 'passcode' ? 'password' : 'text'}
               value={code}
               onChange={(e) => setCode(e.target.value)}
-              placeholder={mode === 'invite' ? '例如：ZT2026VIP' : '请输入口令'}
+              placeholder={mode === 'invite' ? '例如：ZT2026VIP（多码可用逗号或空格分隔）' : '请输入口令'}
               autoFocus
               className="w-full px-4 py-3 rounded-xl bg-[#F7F6F2] border border-[#E5E1D6] text-sm focus:outline-none focus:border-[#C3241E] focus:bg-white transition"
             />

@@ -1,6 +1,31 @@
-import React, { useEffect, useState } from 'react';
-import { Star, Quote, History, Database, Trash2, Download, Sparkles, Cloud, Wand2, Loader2 } from 'lucide-react';
-import type { BasketItem, ExcerptItem, ExposureMap, HistoryItem, ReaderTarget } from '../types';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Star,
+  Quote,
+  History,
+  Database,
+  Trash2,
+  Download,
+  Sparkles,
+  Cloud,
+  Wand2,
+  Loader2,
+  ShoppingBag,
+  KeyRound,
+  Package,
+  Check,
+  Search,
+} from 'lucide-react';
+import type {
+  BasketItem,
+  ContentKind,
+  ExcerptItem,
+  ExposureMap,
+  HistoryItem,
+  InviteQuotaInfo,
+  PurchasedPostItem,
+  ReaderTarget,
+} from '../types';
 import { exportExcerptsMarkdown, saveFilename, triggerDownload } from '../lib/clientExport';
 import { formatQuoteMultiline, formatZhitiaoInlineTitle } from '../lib/quoteFormat';
 import { handleImgError, mediaSrc } from '../lib/mediaUrl';
@@ -41,6 +66,17 @@ interface Props {
   bookmarks: BasketItem[];
   excerpts: ExcerptItem[];
   history: HistoryItem[];
+  showPurchasedTab?: boolean;
+  purchasedCount?: number;
+  purchasedRefreshKey?: string;
+  inviteQuota?: InviteQuotaInfo | null;
+  isInBasket?: (kind: ContentKind, id: string) => boolean;
+  onToggleBasket?: (item: { kind: ContentKind; id: string; title: string; subtitle?: string; coverPic?: string; isQuote?: boolean }) => void;
+  onBatchAddBasket?: (
+    items: Array<{ kind: ContentKind; id: string; title: string; subtitle?: string; coverPic?: string; isQuote?: boolean }>,
+    label?: string
+  ) => void;
+  onOpenSwitchInvite?: () => void;
   onRemoveBookmark: (item: BasketItem) => void;
   onRemoveExcerpt: (id: string) => void;
   onClearHistory: () => void;
@@ -53,13 +89,25 @@ export const LocalHubPage: React.FC<Props> = ({
   bookmarks,
   excerpts,
   history,
+  showPurchasedTab = false,
+  purchasedCount = 0,
+  purchasedRefreshKey = '',
+  inviteQuota = null,
+  isInBasket,
+  onToggleBasket,
+  onBatchAddBasket,
+  onOpenSwitchInvite,
   onRemoveBookmark,
   onRemoveExcerpt,
   onClearHistory,
   onOpenTarget,
   onOpenPoster,
 }) => {
-  const [tab, setTab] = useState<'bookmarks' | 'excerpts' | 'history' | 'archive' | 'cloudFav' | 'ai'>('bookmarks');
+  const [tab, setTab] = useState<'purchased' | 'bookmarks' | 'excerpts' | 'history' | 'archive' | 'cloudFav' | 'ai'>(() =>
+    showPurchasedTab ? 'purchased' : 'bookmarks'
+  );
+  const [purchasedItems, setPurchasedItems] = useState<PurchasedPostItem[]>([]);
+  const [purchasedFilter, setPurchasedFilter] = useState('');
   const [archived, setArchived] = useState<any[]>([]);
   const [cloudFavs, setCloudFavs] = useState<any[]>([]);
   const [aiPrompt, setAiPrompt] = useState('');
@@ -67,14 +115,39 @@ export const LocalHubPage: React.FC<Props> = ({
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    if (tab === 'archive' && exposure.local_archive_search) {
+    if (!showPurchasedTab && tab === 'purchased') {
+      setTab('bookmarks');
+    }
+  }, [showPurchasedTab, tab]);
+
+  useEffect(() => {
+    if (tab === 'purchased' && showPurchasedTab) {
+      setLoading(true);
+      api
+        .invitePurchased(500)
+        .then((r) => setPurchasedItems(Array.isArray(r?.list) ? r.list : []))
+        .catch(() => setPurchasedItems([]))
+        .finally(() => setLoading(false));
+    } else if (tab === 'archive' && exposure.local_archive_search) {
       setLoading(true);
       api.archiveRecent('', 50).then((r) => setArchived(r?.hits || [])).catch(() => setArchived([])).finally(() => setLoading(false));
     } else if (tab === 'cloudFav' && exposure.owner_cloud_favorites) {
       setLoading(true);
       api.selfFavorites(1).then((r) => setCloudFavs(r?.list || [])).catch(() => setCloudFavs([])).finally(() => setLoading(false));
     }
-  }, [tab, exposure.local_archive_search, exposure.owner_cloud_favorites]);
+  }, [tab, showPurchasedTab, purchasedRefreshKey, exposure.local_archive_search, exposure.owner_cloud_favorites]);
+
+  const filteredPurchased = useMemo(() => {
+    const q = purchasedFilter.trim().toLowerCase();
+    if (!q) return purchasedItems;
+    return purchasedItems.filter(
+      (it) =>
+        String(it.title || '').toLowerCase().includes(q) ||
+        String(it.subtitle || '').toLowerCase().includes(q) ||
+        String(it.invite_code || '').toLowerCase().includes(q) ||
+        String(it.item_id || '').toLowerCase().includes(q)
+    );
+  }, [purchasedItems, purchasedFilter]);
 
   const runAiImage = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -93,6 +166,17 @@ export const LocalHubPage: React.FC<Props> = ({
   return (
     <div className="pb-20 md:pb-8">
       <div className="sticky top-0 z-20 bg-[#F7F6F2]/95 backdrop-blur-sm border-b border-[#EBE8E0] px-4 py-2.5 flex items-center gap-4 overflow-x-auto no-scrollbar">
+        {showPurchasedTab && (
+          <button
+            onClick={() => setTab('purchased')}
+            className={`shrink-0 flex items-center gap-1.5 text-sm pb-1 relative cursor-pointer ${
+              tab === 'purchased' ? 'font-bold text-[#1F1E1B]' : 'text-[#8C887E]'
+            }`}
+          >
+            <ShoppingBag className="w-4 h-4 text-[#C3241E]" /> 我购买的 ({Math.max(purchasedCount, purchasedItems.length)})
+            {tab === 'purchased' && <span className="absolute -bottom-1 left-1/2 -translate-x-1/2 w-6 h-0.5 rounded-full bg-[#C3241E]" />}
+          </button>
+        )}
         <button onClick={() => setTab('bookmarks')} className={`shrink-0 flex items-center gap-1.5 text-sm pb-1 relative cursor-pointer ${tab === 'bookmarks' ? 'font-bold text-[#1F1E1B]' : 'text-[#8C887E]'}`}>
           <Star className="w-4 h-4" /> 本地收藏 ({bookmarks.length})
           {tab === 'bookmarks' && <span className="absolute -bottom-1 left-1/2 -translate-x-1/2 w-6 h-0.5 rounded-full bg-[#C3241E]" />}
@@ -126,6 +210,162 @@ export const LocalHubPage: React.FC<Props> = ({
       </div>
 
       <div className="px-4 pt-4 space-y-3">
+        {tab === 'purchased' && showPurchasedTab && (
+          <div className="space-y-3">
+            {/* Compact Quota Pool Summary Banner */}
+            <div className="bg-white rounded-2xl p-3.5 border border-[#EBE8E0] flex items-center justify-between gap-3 flex-wrap">
+              <div className="space-y-0.5 min-w-0">
+                <div className="flex items-center gap-2 flex-wrap text-xs">
+                  <span className="font-bold text-[#1F1E1B] flex items-center gap-1">
+                    <ShoppingBag className="w-3.5 h-3.5 text-[#C3241E]" />
+                    <span>已购解锁帖子（永久畅读）</span>
+                  </span>
+                  {inviteQuota?.metered ? (
+                    <span className="px-2 py-0.5 rounded-full bg-[#FCEAEA] text-[#C3241E] font-mono text-[11px] font-semibold">
+                      剩余额度 {Math.max(0, Number(inviteQuota.remaining ?? 0))} / {inviteQuota.total} 篇
+                    </span>
+                  ) : (
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[11px] font-medium">
+                      畅读中
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-[#8C887E]">
+                  当前绑定 {inviteQuota?.activeCount ?? inviteQuota?.invites?.length ?? 1} 个有效邀请码 · 点击下方帖子即可直接阅读或导出，不重复扣额
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                {onBatchAddBasket && exposure.batch_download && filteredPurchased.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onBatchAddBasket(
+                        filteredPurchased.map((it) => ({
+                          kind: it.kind,
+                          id: String(it.item_id),
+                          title: formatZhitiaoInlineTitle(it.title, { coverPic: it.cover_pic }) || it.title,
+                          subtitle: it.subtitle,
+                          coverPic: it.cover_pic,
+                        })),
+                        '我购买的帖子'
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-xl bg-[#F7F6F2] hover:bg-[#EFECE4] border border-[#E5E1D6] text-xs font-medium text-[#1F1E1B] inline-flex items-center gap-1 cursor-pointer transition"
+                  >
+                    <Package className="w-3.5 h-3.5 text-[#C3241E]" />
+                    <span>全部入下载篮</span>
+                  </button>
+                )}
+                {onOpenSwitchInvite && (
+                  <button
+                    type="button"
+                    onClick={onOpenSwitchInvite}
+                    className="px-3 py-1.5 rounded-xl bg-[#FCEAEA] hover:bg-[#C3241E] text-[#C3241E] hover:text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer transition"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>导入 / 管理邀请码</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {purchasedItems.length > 4 && (
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-[#9A968C] absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  value={purchasedFilter}
+                  onChange={(e) => setPurchasedFilter(e.target.value)}
+                  placeholder="筛选已购买的标题、摘要或邀请码..."
+                  className="w-full pl-8 pr-3 py-2 rounded-xl bg-white border border-[#EBE8E0] text-xs focus:outline-none focus:border-[#C3241E]"
+                />
+              </div>
+            )}
+
+            {loading ? (
+              <div className="py-12 flex justify-center">
+                <Loader2 className="w-5 h-5 animate-spin text-[#C3241E]" />
+              </div>
+            ) : filteredPurchased.length === 0 ? (
+              <div className="bg-white rounded-2xl p-10 text-center text-sm text-[#8C887E] border border-[#EBE8E0] space-y-1.5">
+                <p>{purchasedItems.length === 0 ? '你还没有购买解锁过帖子' : '没有匹配筛选条件的已购帖子'}</p>
+                {purchasedItems.length === 0 && (
+                  <p className="text-xs text-[#9A968C]">在首页、发现、文库或搜索页点击任意文章/范文/真题/练笔完成购买后，会自动收录到这里方便回看。</p>
+                )}
+              </div>
+            ) : (
+              filteredPurchased.map((it) => {
+                const isReaderKind = it.kind === 'article' || it.kind === 'post' || it.kind === 'topic';
+                const cleanTitle = formatZhitiaoInlineTitle(it.title, { coverPic: it.cover_pic }) || it.title;
+                const inBasket = Boolean(isReaderKind && isInBasket && isInBasket(it.kind, String(it.item_id)));
+                const kindLabel = it.kind === 'post' ? '练笔' : it.kind === 'topic' ? '作文题' : it.kind === 'article' ? '文章' : '合集';
+                return (
+                  <div
+                    key={it.doc_key}
+                    className="bg-white rounded-2xl p-3.5 border border-[#EBE8E0] hover:border-[#C3241E]/40 transition flex items-center gap-3"
+                  >
+                    <div
+                      className={`flex-1 min-w-0 space-y-1 ${isReaderKind ? 'cursor-pointer' : ''}`}
+                      onClick={() => {
+                        if (!isReaderKind) return;
+                        onOpenTarget({
+                          kind: it.kind,
+                          id: String(it.item_id),
+                          title: cleanTitle,
+                          subtitle: it.subtitle,
+                          coverPic: it.cover_pic,
+                        });
+                      }}
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="shrink-0 whitespace-nowrap text-[10px] px-1.5 py-0.5 rounded bg-[#F5F3EE] text-[#6E6B64] font-medium">
+                          {kindLabel}
+                        </span>
+                        <span className="shrink-0 whitespace-nowrap text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200/70 font-medium">
+                          已购
+                        </span>
+                        <p className="flex-1 min-w-0 font-serif-zt font-bold text-sm truncate text-[#1F1E1B]">
+                          {cleanTitle}
+                        </p>
+                      </div>
+                      {it.subtitle && <p className="text-xs text-[#76736B] truncate">{it.subtitle}</p>}
+                      <div className="flex items-center gap-2 flex-wrap text-[10px] text-[#9A968C]">
+                        <span className="px-1.5 py-0.5 rounded bg-[#FAF9F6] border border-[#EBE8E0] font-mono text-[#6E6B64]">
+                          由 {it.invite_code} 解锁
+                        </span>
+                        {it.author && <span>{it.author}</span>}
+                        {it.unlocked_at > 0 && <span>· {new Date(it.unlocked_at).toLocaleString()}</span>}
+                      </div>
+                    </div>
+                    {isReaderKind && onToggleBasket && exposure.batch_download && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onToggleBasket({
+                            kind: it.kind,
+                            id: String(it.item_id),
+                            title: cleanTitle,
+                            subtitle: it.subtitle,
+                            coverPic: it.cover_pic,
+                          })
+                        }
+                        className={`shrink-0 px-2.5 py-1.5 rounded-xl text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition ${
+                          inBasket
+                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                            : 'bg-[#F7F6F2] hover:bg-[#FCEAEA] text-[#5E5B54] hover:text-[#C3241E]'
+                        }`}
+                        title={inBasket ? '移出下载篮' : '加入下载篮'}
+                      >
+                        {inBasket ? <Check className="w-3.5 h-3.5" /> : <Package className="w-3.5 h-3.5" />}
+                        <span className="hidden sm:inline">{inBasket ? '已在篮中' : '下载篮'}</span>
+                      </button>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
+
         {tab === 'bookmarks' && (
           bookmarks.length === 0 ? (
             <div className="bg-white rounded-2xl p-10 text-center text-sm text-[#8C887E] border border-[#EBE8E0]">
@@ -136,7 +376,19 @@ export const LocalHubPage: React.FC<Props> = ({
               const cleanTitle = formatZhitiaoInlineTitle(b.title, { coverPic: b.coverPic });
               return (
                 <div key={`${b.kind}:${b.id}`} className="bg-white rounded-2xl p-3.5 border border-[#EBE8E0] flex items-center gap-3">
-                  <div className="flex-1 min-w-0 cursor-pointer" onClick={() => onOpenTarget({ kind: b.kind, id: b.id, title: cleanTitle })}>
+                  <div
+                    className="flex-1 min-w-0 cursor-pointer"
+                    onClick={() =>
+                      onOpenTarget({
+                        kind: b.kind,
+                        id: b.id,
+                        title: cleanTitle,
+                        subtitle: b.subtitle,
+                        coverPic: b.coverPic,
+                        isQuote: b.isQuote,
+                      })
+                    }
+                  >
                     <p className="font-serif-zt font-bold text-sm truncate">{cleanTitle}</p>
                     {b.subtitle && <p className="text-xs text-[#76736B] truncate mt-0.5">{b.subtitle}</p>}
                   </div>
@@ -212,7 +464,16 @@ export const LocalHubPage: React.FC<Props> = ({
                 return (
                   <div
                     key={`${h.kind}:${h.id}`}
-                    onClick={() => onOpenTarget({ kind: h.kind, id: h.id, title: cleanTitle })}
+                    onClick={() =>
+                      onOpenTarget({
+                        kind: h.kind,
+                        id: h.id,
+                        title: cleanTitle,
+                        subtitle: h.subtitle,
+                        coverPic: h.coverPic,
+                        isQuote: h.isQuote,
+                      })
+                    }
                     className="bg-white rounded-2xl p-3.5 border border-[#EBE8E0] hover:border-[#C3241E]/40 cursor-pointer flex items-center justify-between gap-3"
                   >
                     <div className="min-w-0">
@@ -240,7 +501,16 @@ export const LocalHubPage: React.FC<Props> = ({
                 return (
                   <div
                     key={h.doc_key}
-                    onClick={() => onOpenTarget({ kind: h.kind, id: String(h.item_id), title: cleanTitle, subtitle: h.subtitle })}
+                    onClick={() =>
+                      onOpenTarget({
+                        kind: h.kind,
+                        id: String(h.item_id),
+                        title: cleanTitle,
+                        subtitle: h.subtitle,
+                        coverPic: h.cover_pic,
+                        isQuote: Boolean(h._freeQuote || h.is_quote),
+                      })
+                    }
                     className="bg-white rounded-2xl p-3.5 border border-[#EBE8E0] hover:border-emerald-500/50 cursor-pointer"
                   >
                     <div className="flex items-center gap-2 min-w-0">
@@ -267,7 +537,16 @@ export const LocalHubPage: React.FC<Props> = ({
                 return (
                   <div
                     key={a.id || i}
-                    onClick={() => onOpenTarget({ kind: 'article', id: String(a.id), title: cleanTitle, subtitle: a.subtitle })}
+                    onClick={() =>
+                      onOpenTarget({
+                        kind: 'article',
+                        id: String(a.id),
+                        title: cleanTitle,
+                        subtitle: a.subtitle,
+                        coverPic: a.coverPic,
+                        isQuote: Boolean(a._freeQuote),
+                      })
+                    }
                     className="bg-white rounded-2xl p-3.5 border border-[#EBE8E0] cursor-pointer"
                   >
                     <p className="font-serif-zt font-bold text-sm">{cleanTitle}</p>
